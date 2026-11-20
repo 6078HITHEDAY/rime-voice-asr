@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.asr-osd" path="/org/gnome/shell/extensions/asr-osd/">
+    <key name="voice-enabled" type="b">
+      <default>true</default>
+      <summary>启用 F9 语音输入</summary>
+      <description>关闭后按 F9 不再录音，按键直接透传给当前应用。</description>
+    </key>
+    <key name="height" type="i">
+      <default>34</default>
+      <range min="16" max="60"/>
+      <summary>波形区高度（px）</summary>
+      <description>柱子以中心线上下对称，总高即此值。</description>
+    </key>
+    <key name="offset" type="i">
+      <default>48</default>
+      <range min="20" max="90"/>
+      <summary>映射下限（dBFS）</summary>
+      <description>ratio = (dB + offset) / divisor</description>
+    </key>
+    <key name="divisor" type="i">
+      <default>34</default>
+      <range min="12" max="80"/>
+      <summary>映射跨度（dB）</summary>
+      <description>越小越敏感。</description>
+    </key>
+    <key name="gate" type="i">
+      <default>-50</default>
+      <range min="-90" max="-10"/>
+      <summary>噪声门（dBFS）</summary>
+      <description>低于此电平直接当静音，避免安静时抖动。</description>
+    </key>
+    <key name="attack" type="d">
+      <default>0.6</default>
+      <range min="0.05" max="1.0"/>
+      <summary>起音平滑系数</summary>
+      <description>越大上升越快。</description>
+    </key>
+    <key name="release" type="d">
+      <default>0.22</default>
+      <range min="0.05" max="1.0"/>
+      <summary>落音平滑系数</summary>
+      <description>越小回落越慢。</description>
+    </key>
+  </schema>
+</schemalist>
