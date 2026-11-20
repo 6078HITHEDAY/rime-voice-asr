@@ -1,15 +1,44 @@
 # DeepSeek 语音输入 for Rime（ibus-rime + 小鹤双拼）
 
-记录时间：2026-11-16　状态：代码写完、离线自测通过，**尚未在 Rime 里启用**（由用户运行 install.sh）
+在 GNOME、IBus 和 Rime 中使用 F9 语音输入。安装与升级请运行 `bash install.sh`，并重新加载桌面扩展。
 
 ## 一句话
 
 按住 F9 说话，松开 1~2 秒后文字直接上屏。走 DeepSeek 云端 ASR，不装本地模型，不切输入源，不碰剪贴板。
 
+## 标点与专有名词
+
+在「扩展管理器 → ASR Voice → 首选项」选择标点模式。以“打开设置，选好词库。”为例：
+
+| 模式 | 上屏文字 |
+| --- | --- |
+| 完整标点（默认） | 打开设置，选好词库。 |
+| 仅保留逗号 | 打开设置，选好词库 |
+| 无标点 | 打开设置选好词库 |
+
+中英文逗号均适用。小数、域名和词库标准写法内部的符号会保留。设置对下一次录音和 CLI 文件转写生效。
+
+在「自定义词库」点「新增」，填写标准写法和误识别写法，点「保存」。例如标准写法填 `PipeWire`，误识别写法填 `派普维尔｜派普威尔`。再次听到这些写法时，本地会替换为 `PipeWire`。展开已有词条可修改，也可删除后保存。多个词条争用同一别名时，保存会提示冲突。
+
+配置目录为 `${XDG_CONFIG_HOME:-~/.config}/deepseek-asr/`。`punctuation` 可填 `full`、`comma` 或 `none`。`vocabulary.json` 的示例如下：
+
+```json
+[{"term": "PipeWire", "aliases": ["派普维尔", "派普威尔"]}]
+```
+
+DeepSeek 的公开接口仅接收音频。词库在本机对转写结果做单次纠正，词库内容留在本机。可用 `./asr-voice transcribe 文件` 检查最终文字。文件转写支持 16 位 PCM WAV、Ogg Opus（需要 `ffprobe`）和 16 kHz 单声道 16 位小端裸 PCM。双声道文件由服务端识别左声道。[DeepSeek ASR 文档](https://api-docs.deepseek.com/zh-cn/guides/asr)
+
+运行离线测试：
+
+```sh
+python3 -m unittest discover -s tests -v
+node --test tests/osd_logic_test.mjs
+```
+
 ## 架构
 
     按住 F9
-      └─ lua asr_voice.func: os.execute("asr-voice start &")      ← 毫秒级返回，Rime 不卡
+      └─ Lua 调用 asr-voice start --session，保存本次录音的会话 ID
            └─ daemon: pw-cat --record --raw  16k/单声道/s16
                 ├ 每 100ms 算一次 dBFS，开头 0.4s 估底噪，阈值 = clamp(底噪+12, -45, -28)
                 ├ 说过话后连续静音 3s → 自动收尾（兜底忘记松手）
@@ -17,8 +46,8 @@
                 └ POST https://api.deepseek.com/v1/tools/asr → 文本写入 /dev/shm/asr-voice/last.out
 
     松开 F9
-      └─ lua: os.execute("timeout 15 asr-voice stop")             ← 阻塞 1~2 秒（唯一卡顿窗口）
-           └─ 读 last.out → env.engine:commit_text(text)          ← Rime 原生提交上屏
+      └─ Lua 调用 asr-voice stop <会话 ID>，等待或领取自动收尾的结果
+           └─ 读取本次命令的成功输出 → env.engine:commit_text(text)          ← Rime 原生提交上屏
 
 ## 已验证（都是真实运行输出，不是推断）
 
@@ -72,7 +101,7 @@
 
 ## 状态弹层（GNOME Shell 扩展 asr-osd@local）
 
-屏幕中下方浮层，纯文字：`录音中 3s` → `正在转换…` → `已上屏 12 字` / `识别失败：原因`。
+屏幕中下方浮层，纯文字：`录音中 3s` → `正在转换…` → `识别完成 12 字` / `识别失败：原因`。
 深底 #0d0d0d + 金色 #cd9b5a 字、圆角 12px，距屏幕底部 110px，宽高自适应，淡入淡出 120/160ms。
 
 驱动方式：helper 写 `/dev/shm/asr-voice/state`，扩展每 120ms 读一次。**不需要任何触发动作**。
@@ -108,7 +137,7 @@
 
 参数都在 schema `org.gnome.shell.extensions.asr-osd` 里，改了即时生效：
 
-- GUI：扩展管理器（Extensions）→ ASR Voice → 齿轮 → 首选项，里面有总开关 + 6 个数值
+- GUI：扩展管理器（Extensions）→ ASR Voice → 齿轮 → 首选项，里面有总开关、标点模式、词库和 6 个波形参数
 - CLI（扩展私有 schema 需要指定路径）：
 
       EXT=~/.local/share/gnome-shell/extensions/asr-osd@local
@@ -169,7 +198,7 @@ GNOME 51 Wayland 下新建的扩展目录**不会**被运行时扫描：
     helper:  record end reason=松手结束 duration=4.10s speech=True
     helper:  asr ok duration_ms=4096 chars=8
     lua 侧:  commit 24 chars         ← 上屏成功
-    浮层:    录音中 Ns → 正在转换… → 已上屏 N 字（屏幕中下方，用户肉眼确认）
+    浮层:    录音中 Ns → 正在转换… → 已上屏 N 字（当时版本文案）
 
 ⚠ **不要用 portal 截图验证这个浮层**：`portal-shot full` 不包含 shell 自己的界面层
 （`addTopChrome` 的 actor 不在截图里），截出来是空的。验证靠肉眼，或录屏。
@@ -199,7 +228,7 @@ helper 若被 kill 在录音中途，state 文件会停在 `recording`。扩展�
 - 松开到上屏的 1~2 秒里 Rime 阻塞（一个进程服务所有应用，期间输入法无响应）
 - 无录音可视化反馈：按住时界面没有任何提示（Rime 处理器改不了 UI）
 - 说话中途停顿超过 3 秒会被自动截断（静音兜底与"停顿"天然冲突）
-- 失败会往正文里提交 `〔语音失败：原因〕`，`录音太短`（手抖点一下）除外，那是静默跳过
+- 识别失败时浮层显示原因。快速点按产生的过短录音会静默跳过。
 - 音频上行到 DeepSeek 云端（要离线就退回 VoCoType/FunASR 本地模型方案）
 - 只给小鹤双拼打了补丁；换方案要再给对应 custom.yaml 加同一行
 
@@ -215,5 +244,5 @@ helper 若被 kill 在录音中途，state 文件会停在 `recording`。扩展�
     ~/.config/ibus/rime/lua/asr_voice.lua
     ~/.local/share/gnome-shell/extensions/asr-osd@local/   由 install.sh 复制
     ~/.config/deepseek-asr/config    可选：DEEPSEEK_API_KEY=...
-    /dev/shm/asr-voice/              运行时（last.out / state / *.flag / daemon.pid）
+    /dev/shm/asr-voice/              运行时（last.out / state / level / session.json / session.lock）
     ~/.local/state/deepseek-asr/asr-voice.log

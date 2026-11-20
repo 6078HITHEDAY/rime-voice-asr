@@ -7,7 +7,7 @@
   asr-voice cancel           丢弃当前录音
   asr-voice status           打印 running / idle
   asr-voice transcribe FILE  只转写给定音频文件（自测用）
-  asr-voice _daemon          内部：录音 + 静音检测 + 上传识别
+  asr-voice start --session  启动并返回会话 ID，stop/cancel 可指定该 ID
 
 结果文件 /dev/shm/asr-voice/last.out
   第 1 行: ok | err: <原因> | cancelled
@@ -15,34 +15,42 @@
 
 运行时文件（都在 /dev/shm/asr-voice/，重启即清）:
   last.out   最近一次结果
-  stop.flag  通知 daemon 收尾
-  cancel.flag 通知 daemon 丢弃
-  daemon.pid 录音 daemon 的 PID
+  session.json 指向当前会话，sessions/ 保存待领取结果
 
 日志: ~/.local/state/deepseek-asr/asr-voice.log
 配置: ~/.config/deepseek-asr/config（可选，DEEPSEEK_API_KEY=...），
       没有就用 ~/.hermes/.env 里的 DEEPSEEK_API_KEY
 """
 
+import fcntl
+import http.client
+import io
 import json
 import math
 import os
+import re
 import select
 import shutil
 import struct
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
+import uuid
+import wave
+from contextlib import contextmanager
+from pathlib import Path
 
 RUNDIR = "/dev/shm/asr-voice"
 OUTF = os.path.join(RUNDIR, "last.out")
 STATEF = os.path.join(RUNDIR, "state")
 LEVELF = os.path.join(RUNDIR, "level")
-STOPF = os.path.join(RUNDIR, "stop.flag")
-CANCELF = os.path.join(RUNDIR, "cancel.flag")
-PIDF = os.path.join(RUNDIR, "daemon.pid")
+SESSION = Path(RUNDIR, "session.json")
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config", "deepseek-asr")
+WAIT_SECONDS = 14
+MAX_BYTES = 8 * 1024 * 1024
 LOGDIR = os.path.expanduser("~/.local/state/deepseek-asr")
 LOGF = os.path.join(LOGDIR, "asr-voice.log")
 
@@ -68,7 +76,7 @@ def log(msg):
     try:
         os.makedirs(LOGDIR, exist_ok=True)
         with open(LOGF, "a", encoding="utf-8") as f:
-            f.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
+            f.write("{} {}\n".format(time.strftime("%H:%M:%S"), msg))
     except OSError:
         pass
 
@@ -77,17 +85,45 @@ def ensure_dir():
     os.makedirs(RUNDIR, mode=0o700, exist_ok=True)
 
 
-def read_pid():
+@contextmanager
+def locked():
+    ensure_dir()
+    with open(Path(RUNDIR, "session.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def session_path(sid):
+    return Path(RUNDIR, "sessions", sid + ".json")
+
+
+def session(sid=None):
+    if sid is not None and not re.fullmatch(r"[a-f0-9]{32}", sid):
+        return {}
     try:
-        with open(PIDF, "r", encoding="utf-8") as f:
-            return int(f.read().strip())
-    except (OSError, ValueError):
-        return None
+        path = SESSION if sid is None else session_path(sid)
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
 
 
-def daemon_alive():
-    pid = read_pid()
-    return pid if pid and os.path.isdir("/proc/%d" % pid) else None
+def save(record, activate=False):
+    path = session_path(record["id"])
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    if activate:
+        # Forget abandoned results after a day, including sessions interrupted by a crash.
+        cutoff = time.time() - 86400
+        for previous in path.parent.glob("*.json"):
+            if previous.stat().st_mtime < cutoff:
+                previous.unlink()
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record))
+    tmp.replace(path)
+    if activate:
+        link = SESSION.with_suffix(".tmp")
+        link.unlink(missing_ok=True)
+        link.symlink_to(path.relative_to(SESSION.parent))
+        link.replace(SESSION)
 
 
 def write_out(status, text=""):
@@ -120,7 +156,7 @@ def write_level(history):
         ensure_dir()
         tmp = LEVELF + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            f.write(",".join("%.1f" % v for v in history) + "\n")
+            f.write(",".join(f"{v:.1f}" for v in history) + "\n")
         os.replace(tmp, LEVELF)
     except OSError:
         pass
@@ -179,26 +215,81 @@ def frame_dbfs(frame):
 
 # ---------------------------------------------------------------- 识别
 
-def transcribe(pcm):
-    """返回 (status, text)；status 为 ok 或 err: <原因>"""
+def load_preferences():
+    try:
+        mode = (CONFIG / "punctuation").read_text().strip()
+    except (OSError, UnicodeError):
+        mode = "full"
+    aliases = {}
+    try:
+        entries = json.loads((CONFIG / "vocabulary.json").read_text())
+        if not isinstance(entries, list):
+            raise TypeError("词库必须是数组")
+        for entry in entries:
+            term = entry["term"]
+            names = entry["aliases"]
+            if not isinstance(term, str) or not term.strip() or not isinstance(names, list):
+                raise ValueError("词条格式错误")
+            for name in [term, *names]:
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("词条为空")
+                if aliases.setdefault(name, term) != term:
+                    raise ValueError("别名冲突")
+    except FileNotFoundError:
+        pass
+    except (KeyError, OSError, ValueError, TypeError) as e:
+        log("词库读取失败：" + str(e))
+        print("词库读取失败：" + str(e), file=sys.stderr)
+        return mode, {}
+    return mode, aliases
+
+
+def clean_text(text, preferences):
+    mode, aliases = preferences
+    # Split around protected tokens so replacements are single-pass and their symbols survive.
+    parts = []
+    for name in sorted(aliases, key=len, reverse=True):
+        left = r"(?<![A-Za-z0-9_])" if name[0].isascii() and name[0].isalnum() else ""
+        right = r"(?![A-Za-z0-9_])" if name[-1].isascii() and name[-1].isalnum() else ""
+        parts.append(left + re.escape(name) + right)
+    parts.extend([r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+", r"[A-Za-z]+\+\+",
+                  r"[A-Za-z0-9]+(?:['’_-][A-Za-z0-9]+)+"])
+
+    def strip_marks(start, end):
+        if mode not in ("comma", "none"):
+            return text[start:end]
+        result = []
+        for pos in range(start, end):
+            token = text[pos]
+            if unicodedata.category(token).startswith("P") and not (mode == "comma" and token in ",，"):
+                # Preserve a word boundary in compact English lists such as "yes,no".
+                if (pos > 0 and pos + 1 < len(text) and text[pos-1].isascii() and text[pos-1].isalnum()
+                        and text[pos+1].isascii() and text[pos+1].isalnum()):
+                    result.append(" ")
+            else:
+                result.append(token)
+        return "".join(result)
+
+    out = []
+    start = 0
+    for match in re.finditer("|".join(parts), text):
+        out.extend([strip_marks(start, match.start()), aliases.get(match[0], match[0])])
+        start = match.end()
+    return ("".join(out) + strip_marks(start, len(text))).strip()
+
+
+def transcribe(audio, fmt, preferences, deadline):
     key = read_config()
     if not key:
         return "err: 找不到 API key", ""
 
-    if len(pcm) < RATE * 2 * MIN_SECONDS:
-        return "err: 录音太短", ""
-
-    wav = wav_wrap(pcm)
-    if len(wav) > 8 * 1024 * 1024:
-        return "err: 音频超过 8MiB", ""
-
     boundary = "----asrvoice" + os.urandom(8).hex()
     body = b""
-    body += ("--%s\r\n" % boundary).encode()
-    body += b'Content-Disposition: form-data; name="file"; filename="speech.wav"\r\n'
-    body += b"Content-Type: audio/wav\r\n\r\n"
-    body += wav
-    body += ("\r\n--%s--\r\n" % boundary).encode()
+    body += (f"--{boundary}\r\n").encode()
+    body += f'Content-Disposition: form-data; name="file"; filename="speech.{fmt}"\r\n'.encode()
+    body += f"Content-Type: audio/{fmt}\r\n\r\n".encode()
+    body += audio
+    body += (f"\r\n--{boundary}--\r\n").encode()
 
     req = urllib.request.Request(API_URL, data=body, method="POST")
     req.add_header("Authorization", "Bearer " + key)
@@ -207,51 +298,45 @@ def transcribe(pcm):
     last_err = "未知错误"
     for attempt in (1, 2):
         try:
-            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "err: 识别超时", ""
+            with urllib.request.urlopen(req, timeout=min(HTTP_TIMEOUT, remaining)) as resp:
                 payload = json.loads(resp.read().decode("utf-8", "replace"))
             text = (payload.get("text") or "").strip()
-            log("asr ok duration_ms=%s chars=%d" % (payload.get("duration_ms"), len(text)))
+            log(f"asr ok duration_ms={payload.get('duration_ms')} chars={len(text)}")
             if not text:
                 return "err: 没识别出文字（没说话或太小声）", ""
-            return "ok", text
+            return "ok", clean_text(text, preferences)
         except urllib.error.HTTPError as e:
-            detail = ""
             try:
-                detail = e.read().decode("utf-8", "replace")[:120]
-            except Exception:
-                pass
-            last_err = "HTTP %d %s" % (e.code, detail.strip())
-            log("asr http error attempt=%d %s" % (attempt, last_err))
+                detail = e.read(480).decode("utf-8", "replace")[:120]
+            except (OSError, http.client.HTTPException):
+                detail = ""
+            last_err = f"HTTP {e.code} {detail.strip()}"
+            log(f"asr http error attempt={attempt} {last_err}")
             if e.code in (429, 503, 504) and attempt == 1:
                 time.sleep(1.0)
                 continue
             break
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            last_err = "网络错误 %s" % e
-            log("asr net error attempt=%d %s" % (attempt, last_err))
+            last_err = f"网络错误 {e}"
+            log(f"asr net error attempt={attempt} {last_err}")
             if attempt == 1:
                 time.sleep(0.8)
                 continue
             break
         except Exception as e:  # noqa: BLE001
-            last_err = "异常 %s" % e
-            log("asr unexpected error %s" % e)
+            last_err = f"异常 {e}"
+            log(f"asr unexpected error {e}")
             break
     return "err: " + last_err, ""
 
 
 # ---------------------------------------------------------------- 录音 daemon
 
-def run_daemon():
-    ensure_dir()
-    for f in (STOPF, CANCELF):
-        try:
-            os.unlink(f)
-        except OSError:
-            pass
-    with open(PIDF, "w", encoding="utf-8") as f:
-        f.write(str(os.getpid()))
-
+def run_daemon(sid):
+    preferences = load_preferences()
     # 注意：pw-record 往 stdout 写的是 AU 容器（.snd 头），必须用 pw-cat --raw 取裸 PCM
     rec = subprocess.Popen(
         ["pw-cat", "--record", "--raw", "--rate", str(RATE),
@@ -266,12 +351,18 @@ def run_daemon():
     speech_seen = False
     quiet_run = 0.0
     started = time.time()
-    cancelled = False
     reason = ""
 
     fd = rec.stdout.fileno()
     try:
         while True:
+            with locked():
+                current = session(sid)
+                if current.get("id") != sid or current["phase"] != "recording":
+                    return 0
+                if current.get("deadline"):
+                    reason = "松手结束"
+                    break
             r, _, _ = select.select([fd], [], [], 0.1)
             if r:
                 chunk = os.read(fd, 65536)
@@ -287,7 +378,7 @@ def run_daemon():
                     write_level(levels[-WAVE_FRAMES:])
                     if noise_floor is None and len(levels) >= CALIB_FRAMES:
                         noise_floor = sorted(levels[:CALIB_FRAMES])[1]
-                        log("noise_floor=%.1f dBFS" % noise_floor)
+                        log(f"noise_floor={noise_floor:.1f} dBFS")
                     if noise_floor is not None:
                         thr = max(-45.0, min(-28.0, noise_floor + 12.0))
                         if level > thr:
@@ -307,124 +398,180 @@ def run_daemon():
             if not speech_seen and elapsed >= NO_SPEECH_GIVE_UP:
                 reason = "没听到说话"
                 break
-            if os.path.exists(CANCELF):
-                cancelled = True
-                reason = "已取消"
-                break
-            if os.path.exists(STOPF):
-                reason = "松手结束"
-                break
     finally:
         try:
             rec.terminate()
             rec.wait(timeout=2)
-        except Exception:
-            try:
-                rec.kill()
-            except Exception:
-                pass
-        try:
+        except subprocess.TimeoutExpired:
+            rec.kill()
+            rec.wait()
+        finally:
             rec.stdout.close()
-        except Exception:
-            pass
-        try:
-            os.unlink(PIDF)
-        except OSError:
-            pass
+    with locked():
+        current = session(sid)
+        if current.get("id") != sid or current["phase"] != "recording":
+            return 0
+        if reason == "录音进程意外退出":
+            finish(current, "err: " + reason)
+            return 1
+        if len(pcm) < RATE * 2 * MIN_SECONDS:
+            finish(current, "err: 录音太短")
+            return 1
+        current["phase"] = "transcribing"
+        save(current)
+        if session().get("id") == sid:
+            write_state("transcribing")
+        deadline = current.get("deadline", time.monotonic() + WAIT_SECONDS)
+    status, text = transcribe(wav_wrap(pcm), "wav", preferences, deadline)
+    with locked():
+        current = session(sid)
+        if current.get("id") == sid and current["phase"] == "transcribing":
+            if time.monotonic() >= min(deadline, current.get("deadline", deadline)):
+                status, text = "err: 识别超时", ""
+            finish(current, status, text)
+    return 0
 
-    duration = len(pcm) / float(RATE * 2)
-    log("record end reason=%s duration=%.2fs speech=%s" % (reason, duration, speech_seen))
 
-    if cancelled:
-        write_state("idle")
-        write_out("cancelled", "")
-        return 0
-    if duration < MIN_SECONDS:
-        write_state("idle")
-        write_out("err: 录音太短（%.1f 秒）" % duration, "")
-        return 1
-    write_state("transcribing")
-    status, text = transcribe(bytes(pcm))
+def finish(record, status, text=""):
+    if status.startswith("err:"):
+        log(status)
+    record.update(phase="ready", status=status, text=text)
+    save(record)
+    if session().get("id") != record["id"]:
+        return
     write_out(status, text)
-    serial = int(time.time() * 1000)
-    if status == "ok":
+    serial = time.time_ns()
+    if status == "ok" and text:
         write_state("done", len(text), serial)
+    elif status.startswith("err:") and "录音太短" not in status:
+        write_state("error", status[5:][:48], serial)
     else:
-        reason = status[5:].strip() if status.startswith("err:") else status
-        write_state("error", reason[:48], serial)
-    return 0 if status == "ok" else 1
+        write_state("idle")
 
 
-# ---------------------------------------------------------------- 命令
-
-def cmd_start():
-    ensure_dir()
-    if shutil.which("pw-cat") is None:
-        write_out("err: 找不到 pw-cat")
-        return 1
-    if daemon_alive():
-        log("start ignored, already recording")
-        return 0
-    for f in (OUTF, STOPF, CANCELF):
+def cmd_start(tagged=False):
+    with locked():
+        current = session()
+        if current.get("phase") == "recording" and Path("/proc", str(current["pid"])).exists():
+            return 1 if tagged else 0
+        sid = uuid.uuid4().hex
+        record = {"id": sid, "phase": "recording"}
+        Path(OUTF).unlink(missing_ok=True)
         try:
-            os.unlink(f)
-        except OSError:
-            pass
-    subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "_daemon"],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, start_new_session=True,
-    )
-    for _ in range(50):
-        if daemon_alive():
-            write_state("recording", int(time.time()))
-            log("start spawned")
-            return 0
+            if not shutil.which("pw-cat"):
+                raise OSError("找不到 pw-cat")
+            proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "_daemon", sid],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            save(record, activate=True)
+            finish(record, "err: " + str(e))
+            return 1
+        record["pid"] = proc.pid
+        save(record, activate=True)
+        if current.get("phase") == "claimed":
+            session_path(current["id"]).unlink(missing_ok=True)
+        write_state("recording", int(time.time()))
+        if tagged:
+            print(sid)
+    return 0
+
+
+def cmd_stop(sid=None):
+    deadline = time.monotonic() + WAIT_SECONDS
+    while True:
+        with locked():
+            current = session(sid)
+            if not current or current["phase"] == "claimed":
+                if not current and not sid:
+                    write_out("err: 没有正在进行的录音")
+                print("err: 没有正在进行的录音")
+                return 1
+            sid = current["id"]
+            if current["phase"] != "ready" and time.monotonic() >= deadline:
+                finish(current, "err: 识别超时")
+            if current["phase"] == "ready":
+                print(current["status"])
+                print(current["text"])
+                if session().get("id") == sid:
+                    current.update(phase="claimed", text="")
+                    save(current)
+                else:
+                    session_path(sid).unlink()
+                return int(current["status"].startswith("err:"))
+            if "deadline" not in current:
+                current["deadline"] = deadline
+                save(current)
+            deadline = min(deadline, current["deadline"])
         time.sleep(0.02)
-    write_out("err: 录音进程没起来")
-    return 1
 
 
-def cmd_stop():
-    if not daemon_alive():
-        write_out("err: 没有正在进行的录音")
-        return 1
-    open(STOPF, "w").close()
-    deadline = time.time() + 14
-    while time.time() < deadline:
-        if os.path.exists(OUTF):
-            return 0
-        time.sleep(0.02)
-    write_out("err: 识别超时")
-    return 1
-
-
-def cmd_cancel():
-    if not daemon_alive():
-        return 0
-    open(CANCELF, "w").close()
-    time.sleep(0.3)
+def cmd_cancel(sid=None):
+    with locked():
+        current = session(sid)
+        if current and current["phase"] != "claimed":
+            finish(current, "cancelled")
     return 0
 
 
 def cmd_status():
-    print("running" if daemon_alive() else "idle")
+    with locked():
+        print("running" if session().get("phase") in ("recording", "transcribing") else "idle")
     return 0
 
 
-def cmd_transcribe(path):
+def read_audio(path):
     with open(path, "rb") as f:
-        data = f.read()
-    if data[:4] == b"RIFF":
-        idx = data.find(b"data")
-        pcm = data[idx + 8:] if idx > 0 else data
+        audio = f.read(MAX_BYTES + 1)
+    if len(audio) > MAX_BYTES:
+        raise ValueError("音频超过 8 MiB")
+    fmt = "wav"
+    if audio.startswith(b"RIFF"):
+        with wave.open(io.BytesIO(audio)) as stream:
+            channels, width, rate, frames = stream.getparams()[:4]
+            rates = (8000, 16000, 22050, 24000, 32000, 44100, 48000)
+            if width != 2 or channels not in (1, 2) or rate not in rates:
+                raise ValueError("不支持的 WAV 格式")
+            if len(stream.readframes(frames)) != frames * channels * width:
+                raise ValueError("WAV 数据不完整")
+            duration = frames / rate
+    elif audio.startswith(b"OggS"):
+        fmt = "ogg"
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-read_intervals", "%+#1", "-show_entries",
+             "packet_side_data=skip_samples:stream=duration_ts,channels,codec_name", "-of", "json", path],
+            capture_output=True, check=True)
+        metadata = json.loads(probe.stdout)
+        streams = metadata["streams"]
+        if len(streams) != 1 or streams[0]["codec_name"] != "opus" or streams[0]["channels"] not in (1, 2):
+            raise ValueError("需要单声道或双声道 Ogg Opus")
+        # Ogg Opus granule positions include decoder pre-skip, measured at 48 kHz.
+        packets = metadata.get("packets") or [{}]
+        skip = sum(item.get("skip_samples", 0) for item in packets[0].get("side_data_list", []))
+        duration = (int(streams[0]["duration_ts"]) - skip) / 48000
     else:
-        pcm = data
-    status, text = transcribe(pcm)
+        if Path(path).suffix.lower() in (".wav", ".ogg", ".opus") or len(audio) % 2:
+            raise ValueError("音频格式错误")
+        duration = len(audio) / (2 * RATE)
+        audio = wav_wrap(audio)
+    if duration < MIN_SECONDS or duration > 120:
+        raise ValueError("音频时长应为 0.3 至 120 秒")
+    if len(audio) > MAX_BYTES:
+        raise ValueError("音频超过 8 MiB")
+    return audio, fmt
+
+
+def cmd_transcribe(path):
+    try:
+        audio, fmt = read_audio(path)
+        status, text = transcribe(audio, fmt, load_preferences(), time.monotonic() + WAIT_SECONDS)
+    except (OSError, ValueError, wave.Error, EOFError, KeyError, subprocess.SubprocessError) as e:
+        status, text = "err: 无法读取音频 " + str(e), ""
     print(status)
     if text:
         print(text)
-    return 0 if status == "ok" else 1
+    return int(status != "ok")
 
 
 def main(argv):
@@ -433,15 +580,23 @@ def main(argv):
         return 2
     cmd = argv[1]
     if cmd == "start":
-        return cmd_start()
+        return cmd_start(argv[2:] == ["--session"])
     if cmd == "stop":
-        return cmd_stop()
+        return cmd_stop(argv[2] if len(argv) > 2 else None)
     if cmd == "cancel":
-        return cmd_cancel()
+        return cmd_cancel(argv[2] if len(argv) > 2 else None)
     if cmd == "status":
         return cmd_status()
-    if cmd == "_daemon":
-        return run_daemon()
+    if cmd == "_daemon" and len(argv) == 3:
+        sid = argv[2]
+        try:
+            return run_daemon(sid)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+            with locked():
+                record = session(sid)
+                if record.get("id") == sid and record["phase"] in ("transcribing", "recording"):
+                    finish(record, "err: " + str(e))
+            return 1
     if cmd == "transcribe" and len(argv) > 2:
         return cmd_transcribe(argv[2])
     print(__doc__)

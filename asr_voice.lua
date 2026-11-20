@@ -8,11 +8,11 @@ local kNoop = 2
 
 local HOME = os.getenv("HOME") or ""
 local BIN = HOME .. "/.local/bin/asr-voice"
-local OUTF = "/dev/shm/asr-voice/last.out"
+local HELPER = "'" .. BIN:gsub("'", "'\\''") .. "'"
 local ENABLED = "/dev/shm/asr-voice/enabled"
 local LOGF = "/dev/shm/asr_voice.log"
 local LOG_MAX = 512 * 1024      -- 日志超过 512KB 就清空重来（/dev/shm 是内存）
-local STOP_TIMEOUT = 15
+
 
 local M = {}
 
@@ -44,67 +44,46 @@ local function log(s)
   f:close()
 end
 
-local function read_result()
-  local f = io.open(OUTF, "r")
-  if not f then
-    return nil, nil
-  end
-  local data = f:read("*a") or ""
-  f:close()
-  data = data:gsub("\n$", "")
-  local status, text = data:match("^([^\n]*)\n(.*)$")
-  if not status then
-    return data, ""
-  end
-  return status, text
-end
-
-function M.init(env)
-  log("init, bin=" .. BIN)
+local function command(args)
+  local pipe = io.popen(HELPER .. " " .. args .. " 2>/dev/null", "r")
+  if not pipe then return "" end
+  local data = pipe:read("*a") or ""
+  pipe:close()
+  return data:gsub("\n$", "")
 end
 
 function M.func(key, env)
   local repr = key:repr() or ""
-
-  -- 按下 F9：后台起录音，立刻返回，不阻塞输入法
   if repr == "F9" then
-    if not voice_enabled() then
-      return kNoop          -- 扩展被停用/开关关闭：F9 透传给应用
-    end
-    os.execute(BIN .. " start >/dev/null 2>&1 &")
-    log("press -> start")
+    if env.asr_down then return kAccepted end
+    if not voice_enabled() then return kNoop end
+    env.asr_down = true
+    env.asr_session = command("start --session"):match("^([0-9a-f]+)$")
     return kAccepted
   end
 
-  -- 松开 F9：等识别结果（1~2 秒），原生提交上屏
-  if repr == "Release+F9" then
-    if not voice_enabled() then
-      return kNoop
-    end
-    os.execute("timeout " .. STOP_TIMEOUT .. " " .. BIN .. " stop >/dev/null 2>&1")
-    local status, text = read_result()
-    if status == "ok" and text and text ~= "" then
-      env.engine:commit_text(text)
-      log("commit " .. tostring(#text) .. " chars")
-    elseif status == "cancelled" then
-      log("cancelled")
-    elseif status and status:find("录音太短") then
-      -- 手抖点了 F9 就直接松开：静默跳过，别污染正文
-      log("skip: " .. status)
-    elseif status and status:sub(1, 4) == "err:" then
-      local reason = status:sub(6):gsub("^%s+", "")
-      if #reason > 40 then
-        reason = reason:sub(1, 40) .. "…"
+  if repr == "Release+F9" and env.asr_down then
+    local sid = env.asr_session
+    env.asr_down, env.asr_session = false, nil
+    if sid then
+      if voice_enabled() then
+        local result = command("stop " .. sid)
+        local text = result:match("^ok\n(.+)$")
+        if text and voice_enabled() then
+          env.engine:commit_text(text)
+          log("commit bytes=" .. #text)
+        end
+      else
+        command("cancel " .. sid)
       end
-      env.engine:commit_text("〔语音失败：" .. reason .. "〕")
-      log("fail: " .. status)
-    else
-      log("no result")
     end
     return kAccepted
   end
-
   return kNoop
+end
+
+function M.fini(env)
+  if env.asr_session then command("cancel " .. env.asr_session) end
 end
 
 return M

@@ -134,10 +134,19 @@ export default class AsrOsd extends Extension {
             : String(value);
         if (v === this._enabledValue)
             return;
-        this._enabledValue = v;
+
         try {
             GLib.mkdir_with_parents(RUNDIR, 0o700);
             GLib.file_set_contents(ENABLED_FILE, v);
+            this._enabledValue = v;
+            if (v === '0' && GLib.file_test(`${RUNDIR}/session.json`, GLib.FileTest.EXISTS)) {
+                const [ok, bytes] = GLib.file_get_contents(`${RUNDIR}/session.json`);
+                if (ok) {
+                    const {id, phase} = JSON.parse(new TextDecoder().decode(bytes));
+                    if (phase !== 'claimed' && /^[a-f0-9]{32}$/.test(id))
+                        GLib.spawn_async(null, [`${GLib.get_home_dir()}/.local/bin/asr-voice`, 'cancel', id], null, 0, null);
+                }
+            }
         } catch (e) {
             logError(e, 'asr-osd 写 enabled 失败');
         }
@@ -338,7 +347,7 @@ export default class AsrOsd extends Extension {
             pinned = true;
             break;
         case 'done':
-            text = `已上屏 ${st.extra} 字`;
+            text = `识别完成 ${st.extra} 字`;
             key = `done:${st.serial}`;
             break;
         case 'error':
