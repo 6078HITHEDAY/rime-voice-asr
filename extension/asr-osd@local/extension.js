@@ -1,3 +1,4 @@
+import {advance, draw, WAVE_BARS} from './wave.js';
 // asr-osd@local —— 语音输入浮层 + 总开关
 //
 // 输入：/dev/shm/asr-voice/state   单行 tab 分隔，由 asr-voice helper 写
@@ -8,7 +9,9 @@
 //
 // 参数走 GSettings（org.gnome.shell.extensions.asr-osd），可在扩展管理器的齿轮里改，即时生效。
 
+import Cairo from 'cairo';
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
@@ -23,11 +26,9 @@ const ENABLED_FILE = `${RUNDIR}/enabled`;
 const POLL_MS = 120;
 const BOTTOM_OFFSET = 110;      // 距屏幕底部的像素
 const WAVE_W = 44;              // 6 根柱子占的宽度
-const WAVE_BARS = 6;
-const BAR_WIDTH = 3.5;
-const BAR_GAP = 4.5;
-const CLEAR_OP = 0;             // cairo CLEAR
+
 const HIDE_AFTER = {done: 1.4, error: 3.0};   // 秒
+const TRANSCRIBING_TIMEOUT = 25;              // 秒：helper 异常退出时防止"正在转换…"常驻
 
 const BOX_STYLE =
     'background-color: rgba(13, 13, 13, 0.94);' +
@@ -72,16 +73,35 @@ export default class AsrOsd extends Extension {
         // 尺寸一变就重新居中（文字长度、波形高度都会影响宽度/高度）
         this._box.connect('notify::width', () => this._place());
         this._box.connect('notify::height', () => this._place());
+        this._box.connect('destroy', () => {
+            this._stopTimer();
+            if (this._placeIdleId) {
+                GLib.Source.remove(this._placeIdleId);
+                this._placeIdleId = 0;
+            }
+            this._box = null;
+            this._label = null;
+            this._wave = null;
+        });
 
         Main.layoutManager.addTopChrome(this._box, {
             affectsStruts: false,
             trackFullscreen: false,
         });
 
+        this._decoder = new TextDecoder();
         this._levels = [];
         this._barSmooth = new Array(WAVE_BARS).fill(0);
         this._lastKey = 'idle';
+        this._lastText = '';
         this._hideAt = 0;
+        this._hiding = false;
+        this._placeIdleId = 0;
+        this._timer = 0;
+        this._monitor = null;
+        this._monitorId = 0;
+        this._transcribingKey = null;
+        this._transcribingSince = 0;
 
         this._settingsId = this._settings.connect('changed', () => {
             this._cfg = this._readCfg();
@@ -95,22 +115,45 @@ export default class AsrOsd extends Extension {
 
         this._writeEnabled();
 
-        this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, POLL_MS, () => {
-            try {
-                this._tick();
-            } catch (e) {
-                logError(e, 'asr-osd tick failed');
-            }
-            return GLib.SOURCE_CONTINUE;
-        });
+        try {
+            const dir = Gio.File.new_for_path(RUNDIR);
+            this._monitor = dir.monitor_directory(Gio.FileMonitorFlags.NONE, null);
+            this._monitorId = this._monitor.connect('changed', (_mon, file, otherFile) => {
+                const name = file?.get_basename();
+                const other = otherFile?.get_basename();
+                if (name === 'state' || other === 'state') {
+                    try {
+                        this._tick();
+                    } catch (e) {
+                        console.error(e, 'asr-osd monitor tick failed');
+                    }
+                }
+            });
+        } catch (e) {
+            console.error(e, 'asr-osd monitor_directory failed, falling back to polling');
+            this._monitor = null;
+            this._monitorId = 0;
+            this._ensureTimer();
+        }
+
+        this._tick();
     }
 
     disable() {
         this._writeEnabled('0');
 
-        if (this._timer) {
-            GLib.source_remove(this._timer);
-            this._timer = 0;
+        this._stopTimer();
+        if (this._monitor) {
+            if (this._monitorId) {
+                this._monitor.disconnect(this._monitorId);
+                this._monitorId = 0;
+            }
+            this._monitor.cancel();
+            this._monitor = null;
+        }
+        if (this._placeIdleId) {
+            GLib.Source.remove(this._placeIdleId);
+            this._placeIdleId = 0;
         }
         if (this._settingsId) {
             this._settings.disconnect(this._settingsId);
@@ -124,6 +167,37 @@ export default class AsrOsd extends Extension {
         this._label = null;
         this._wave = null;
         this._settings = null;
+        this._decoder = null;
+        this._levels = null;
+        this._barSmooth = null;
+        this._cfg = null;
+        this._enabledValue = null;
+        this._hiding = false;
+        this._lastKey = null;
+        this._lastText = '';
+        this._hideAt = 0;
+        this._transcribingKey = null;
+        this._transcribingSince = 0;
+    }
+
+    _ensureTimer() {
+        if (this._timer || !this._box)
+            return;
+        this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, POLL_MS, () => {
+            try {
+                this._tick();
+            } catch (e) {
+                console.error(e, 'asr-osd tick failed');
+            }
+            return this._timer ? GLib.SOURCE_CONTINUE : GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _stopTimer() {
+        if (this._timer) {
+            GLib.Source.remove(this._timer);
+            this._timer = 0;
+        }
     }
 
     // ---------------------------------------------------------------- 开关
@@ -142,13 +216,15 @@ export default class AsrOsd extends Extension {
             if (v === '0' && GLib.file_test(`${RUNDIR}/session.json`, GLib.FileTest.EXISTS)) {
                 const [ok, bytes] = GLib.file_get_contents(`${RUNDIR}/session.json`);
                 if (ok) {
-                    const {id, phase} = JSON.parse(new TextDecoder().decode(bytes));
-                    if (phase !== 'claimed' && /^[a-f0-9]{32}$/.test(id))
-                        GLib.spawn_async(null, [`${GLib.get_home_dir()}/.local/bin/asr-voice`, 'cancel', id], null, 0, null);
+                    const {id, phase} = JSON.parse(this._decode(bytes));
+                    const helper = `${GLib.get_home_dir()}/.local/bin/asr-voice`;
+                    if (phase !== 'claimed' && /^[a-f0-9]{32}$/.test(id) &&
+                        GLib.file_test(helper, GLib.FileTest.IS_EXECUTABLE))
+                        GLib.spawn_async(null, [helper, 'cancel', id], null, 0, null);
                 }
             }
         } catch (e) {
-            logError(e, 'asr-osd 写 enabled 失败');
+            console.error(e, 'asr-osd 写 enabled 失败');
         }
     }
 
@@ -170,12 +246,18 @@ export default class AsrOsd extends Extension {
 
     // ---------------------------------------------------------------- 读取
 
+    _decode(bytes) {
+        if (!this._decoder)
+            this._decoder = new TextDecoder();
+        return this._decoder.decode(bytes);
+    }
+
     _readState() {
         try {
             const [ok, data] = GLib.file_get_contents(STATE_FILE);
             if (!ok)
                 return {kind: 'idle', extra: '', serial: ''};
-            const text = new TextDecoder().decode(data).trim();
+            const text = this._decode(data).trim();
             if (!text)
                 return {kind: 'idle', extra: '', serial: ''};
             const parts = text.split('\t');
@@ -194,7 +276,7 @@ export default class AsrOsd extends Extension {
             const [ok, data] = GLib.file_get_contents(LEVEL_FILE);
             if (!ok)
                 return [];
-            const text = new TextDecoder().decode(data).trim();
+            const text = this._decode(data).trim();
             if (!text)
                 return [];
             return text.split(',')
@@ -223,18 +305,6 @@ export default class AsrOsd extends Extension {
 
     // ---------------------------------------------------------------- 波形
 
-    _targetBars(cfg) {
-        const vals = this._levels || [];
-        const out = [];
-        for (let i = 0; i < WAVE_BARS; i++) {
-            const idx = vals.length - WAVE_BARS + i;    // 最右 = 最新一帧
-            const db = idx >= 0 ? vals[idx] : -120;
-            const gated = db < cfg.gate ? -120 : db;
-            out.push(Math.min(1, Math.max(0, (gated + cfg.offset) / cfg.divisor)));
-        }
-        return out;
-    }
-
     _drawWave() {
         if (!this._wave)
             return;
@@ -242,42 +312,37 @@ export default class AsrOsd extends Extension {
         const [w, h] = this._wave.get_surface_size();
 
         cr.save();
-        cr.setOperator(CLEAR_OP);
+        cr.setOperator(Cairo.Operator.CLEAR);
         cr.paint();
         cr.restore();
 
-        const half = (h - 6) / 2;
-        const totalW = WAVE_BARS * BAR_WIDTH + (WAVE_BARS - 1) * BAR_GAP;
-        const x0 = (w - totalW) / 2 + BAR_WIDTH / 2;
-
-        cr.setLineCap(1);     // ROUND
-        cr.setLineJoin(1);
-        cr.setLineWidth(BAR_WIDTH);
-        cr.setSourceRGBA(205 / 255, 155 / 255, 90 / 255, 0.95);
-
-        for (let i = 0; i < WAVE_BARS; i++) {
-            const ratio = this._barSmooth[i] || 0;
-            const hh = Math.max(BAR_WIDTH / 2, ratio * half);
-            const x = x0 + i * (BAR_WIDTH + BAR_GAP);
-            cr.moveTo(x, h / 2 - hh);
-            cr.lineTo(x, h / 2 + hh);
-            cr.stroke();
-        }
+        draw(cr, w, h, this._barSmooth);
     }
 
     // ---------------------------------------------------------------- 显示
 
-    _show(text) {
-        if (!this._box)
+    _schedulePlace() {
+        if (this._placeIdleId)
             return;
-        this._label.set_text(text);
-        this._box.show();
-        this._place();
         // 文字换行宽后 allocation 才更新，下一帧再摆一次确保水平居中
-        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+        this._placeIdleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            this._placeIdleId = 0;
             this._place();
             return GLib.SOURCE_REMOVE;
         });
+    }
+
+    _show(text) {
+        if (!this._box)
+            return;
+        this._hiding = false;
+        if (typeof this._box.remove_all_transitions === 'function')
+            this._box.remove_all_transitions();
+        this._lastText = text;
+        this._label.set_text(text);
+        this._box.show();
+        this._place();
+        this._schedulePlace();
         this._box.ease({
             opacity: 255,
             duration: 120,
@@ -286,15 +351,24 @@ export default class AsrOsd extends Extension {
     }
 
     _hide() {
-        if (!this._box || !this._box.visible)
+        if (!this._box || !this._box.visible || this._hiding)
             return;
+        if (this._box.opacity === 0) {
+            this._box.hide();
+            return;
+        }
+        this._hiding = true;
+        if (typeof this._box.remove_all_transitions === 'function')
+            this._box.remove_all_transitions();
         this._box.ease({
             opacity: 0,
             duration: 160,
             mode: Clutter.AnimationMode.EASE_IN_QUAD,
             onComplete: () => {
-                if (this._box)
+                if (this._hiding && this._box) {
+                    this._hiding = false;
                     this._box.hide();
+                }
             },
         });
     }
@@ -307,16 +381,15 @@ export default class AsrOsd extends Extension {
         const now = GLib.get_monotonic_time() / 1000000;
         const cfg = this._cfg;
 
+        if (st.kind !== 'transcribing') {
+            this._transcribingKey = null;
+            this._transcribingSince = 0;
+        }
+
         // 只有录音中显示波形，其余状态收起
         if (st.kind === 'recording') {
             this._levels = this._readLevels();
-            const targets = this._targetBars(cfg);
-            for (let i = 0; i < WAVE_BARS; i++) {
-                const cur = this._barSmooth[i];
-                const t = targets[i];
-                const a = t > cur ? cfg.attack : cfg.release;   // 起音快、落音慢
-                this._barSmooth[i] = cur + (t - cur) * a;
-            }
+            advance(this._levels, this._barSmooth, cfg);
             if (!this._wave.visible)
                 this._wave.show();
             this._wave.queue_repaint();
@@ -337,15 +410,25 @@ export default class AsrOsd extends Extension {
             if (elapsed > 130)
                 break;          // 残留状态兜底：helper 被 kill 时别永远显示"录音中"
             text = `录音中  ${elapsed}s`;
-            key = `recording:${st.extra}`;
+            key = `recording:${st.serial || st.extra}`;
             pinned = true;
             break;
         }
-        case 'transcribing':
+        case 'transcribing': {
+            const start = parseFloat(st.extra);
+            const tKey = `transcribing:${st.serial || st.extra}`;
+            if (this._transcribingKey !== tKey) {
+                this._transcribingKey = tKey;
+                this._transcribingSince = now;
+            }
+            if ((!Number.isNaN(start) && (Date.now() / 1000 - start) > TRANSCRIBING_TIMEOUT) ||
+                (now - this._transcribingSince > TRANSCRIBING_TIMEOUT))
+                break;          // 残留状态兜底：helper 异常退出时别永远显示"正在转换…"
             text = '正在转换…';
-            key = 'transcribing';
+            key = tKey;
             pinned = true;
             break;
+        }
         case 'done':
             text = `识别完成 ${st.extra} 字`;
             key = `done:${st.serial}`;
@@ -359,9 +442,12 @@ export default class AsrOsd extends Extension {
         }
 
         if (text === null) {
-            // 未知状态只隐藏，不动 _lastKey（否则残留的 done 会反复弹）
+            if (st.kind === 'idle')
+                this._lastKey = 'idle';
             this._hide();
             this._hideAt = 0;
+            if (this._monitor)
+                this._stopTimer();
             return;
         }
 
@@ -369,10 +455,12 @@ export default class AsrOsd extends Extension {
             this._lastKey = key;
             this._show(text);
             this._hideAt = pinned ? 0 : now + HIDE_AFTER[st.kind];
+            this._ensureTimer();
             return;
         }
 
-        if (st.kind === 'recording') {
+        if (st.kind === 'recording' && text !== this._lastText) {
+            this._lastText = text;
             this._label.set_text(text);
             this._place();       // 秒数变宽也不跑偏
         }
@@ -381,5 +469,10 @@ export default class AsrOsd extends Extension {
             this._hide();
             this._hideAt = 0;
         }
+
+        if (pinned || this._hideAt > 0)
+            this._ensureTimer();
+        else if (this._monitor)
+            this._stopTimer();
     }
 }

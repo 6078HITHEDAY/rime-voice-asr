@@ -167,6 +167,83 @@ time.sleep(8)
         self.api["cmd_cancel"]("c" * 32)
         self.assertEqual(self.stop("c" * 32), (0, "cancelled\n\n"))
 
+    def test_dead_daemon_fails_fast(self):
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        sid = "d" * 32
+        self.api["save"]({"id": sid, "phase": "transcribing", "pid": dead.pid}, activate=True)
+        started = time.monotonic()
+        rc, out = self.stop(sid)
+        self.assertEqual(rc, 1)
+        self.assertIn("录音进程意外退出", out)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertTrue((self.root / "state").read_text().startswith("error\t"))
+
+    def test_high_noise_floor_still_triggers_silence_end(self):
+        # 模拟 -19 dBFS 高底噪环境下说话（约 -3 dBFS）后再恢复底噪，静音收尾必须能正常触发
+        wrapper = self.root / "helper_noisy"
+        wrapper.write_text(f"""import runpy, sys
+from pathlib import Path
+api = runpy.run_path({str(SOURCE)!r})['main'].__globals__
+root = Path(__file__).parent
+api.update(__file__=__file__, RUNDIR=str(root), SESSION=root/'session.json',
+           OUTF=str(root/'last.out'), STATEF=str(root/'state'), LEVELF=str(root/'level'),
+           CONFIG=root, WAIT_SECONDS=2, transcribe=lambda *a: ('ok', '高底噪测试'), log=lambda _: None)
+sys.exit(api['main'](sys.argv))
+""")
+        microphone = self.root / "pw-cat"
+        microphone.write_text("""#!/usr/bin/python3
+import struct, sys, time
+# 0.5s -19 dBFS 底噪 (amp=3670) + 0.5s -3 dBFS 人声 (amp=23000) + 3.4s -19 dBFS 底噪
+noise = struct.pack('<h', 3670)
+speech = struct.pack('<h', 23000)
+sys.stdout.buffer.write(noise * 8000 + speech * 8000 + noise * 55000)
+sys.stdout.buffer.flush()
+time.sleep(8)
+""")
+        microphone.chmod(0o755)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+
+        def run(*args):
+            return subprocess.run([sys.executable, str(wrapper), *args], env=env,
+                                  capture_output=True, text=True, timeout=5, check=False)
+
+        sid = run("start", "--session").stdout.strip()
+        self.assertRegex(sid, "^[0-9a-f]{32}$")
+        state_line = (self.root / "state").read_text().strip()
+        self.assertTrue(state_line.startswith("recording\t") and state_line.endswith("\t" + sid))
+        deadline = time.monotonic() + 4
+        while self.api["session"](sid).get("phase") != "ready":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        self.assertEqual(run("stop", sid).stdout, "ok\n高底噪测试\n")
+
+    def test_read_config_prefers_keyring_and_falls_back(self):
+        cfg = self.root / "config"
+        cfg.write_text('DEEPSEEK_API_KEY="sk-file-456"\n')
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="sk-keyring-123\n", stderr="")
+
+        with patch("shutil.which", return_value="/usr/bin/secret-tool"), \
+             patch("subprocess.run", side_effect=fake_run):
+            self.assertEqual(self.api["read_config"](), "sk-keyring-123")
+        self.assertEqual(seen[0], ["secret-tool", "lookup", "service", "deepseek-asr", "account", "api-key"])
+
+        not_found = subprocess.CompletedProcess([], 1, stdout="", stderr="")
+        with patch("shutil.which", return_value="/usr/bin/secret-tool"), \
+             patch("subprocess.run", return_value=not_found):
+            self.assertEqual(self.api["read_config"](), "sk-file-456")
+
+        cfg.unlink()
+        with patch("shutil.which", return_value="/usr/bin/secret-tool"), \
+             patch("subprocess.run", side_effect=subprocess.TimeoutExpired("secret-tool", 2)), \
+             patch("os.path.expanduser", return_value=str(self.root / "missing.env")), \
+             patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-env-789"}):
+            self.assertEqual(self.api["read_config"](), "sk-env-789")
+
 
 if __name__ == "__main__":
     unittest.main()

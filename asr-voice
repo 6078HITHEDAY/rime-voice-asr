@@ -18,8 +18,9 @@
   session.json 指向当前会话，sessions/ 保存待领取结果
 
 日志: ~/.local/state/deepseek-asr/asr-voice.log
-配置: ~/.config/deepseek-asr/config（可选，DEEPSEEK_API_KEY=...），
-      没有就用 ~/.hermes/.env 里的 DEEPSEEK_API_KEY
+配置: 优先读取系统密钥环（GNOME Keyring，扩展首选项加密保存），
+      其次 ~/.config/deepseek-asr/config（DEEPSEEK_API_KEY=...），
+      再次 ~/.hermes/.env 里的 DEEPSEEK_API_KEY
 """
 
 import fcntl
@@ -53,6 +54,7 @@ WAIT_SECONDS = 14
 MAX_BYTES = 8 * 1024 * 1024
 LOGDIR = os.path.expanduser("~/.local/state/deepseek-asr")
 LOGF = os.path.join(LOGDIR, "asr-voice.log")
+LOG_MAX = 512 * 1024
 
 RATE = 16000
 CHANNELS = 1
@@ -75,10 +77,26 @@ API_URL = "https://api.deepseek.com/v1/tools/asr"
 def log(msg):
     try:
         os.makedirs(LOGDIR, exist_ok=True)
+        try:
+            if os.path.getsize(LOGF) > LOG_MAX:
+                os.replace(LOGF, LOGF + ".1")
+        except OSError:
+            pass
         with open(LOGF, "a", encoding="utf-8") as f:
             f.write("{} {}\n".format(time.strftime("%H:%M:%S"), msg))
     except OSError:
         pass
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        info = Path("/proc", str(pid), "stat").read_text()
+        pos = info.rfind(")")
+        return pos != -1 and info[pos + 2:pos + 3] != "Z"
+    except OSError:
+        return False
 
 
 def ensure_dir():
@@ -162,10 +180,34 @@ def write_level(history):
         pass
 
 
+SECRET_SERVICE = "deepseek-asr"
+SECRET_ACCOUNT = "api-key"
+
+
+def read_keyring_key():
+    """从系统密钥环（GNOME Keyring / libsecret）读取加密保存的 DeepSeek API key"""
+    if not shutil.which("secret-tool"):
+        return None
+    try:
+        res = subprocess.run(
+            ["secret-tool", "lookup", "service", SECRET_SERVICE, "account", SECRET_ACCOUNT],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    key = res.stdout.strip()
+    return key if key and key != "***" else None
+
+
 def read_config():
-    """key 优先取 ~/.config/deepseek-asr/config，其次 ~/.hermes/.env"""
+    """key 优先取系统密钥环，其次 ~/.config/deepseek-asr/config，再次 ~/.hermes/.env"""
+    key = read_keyring_key()
+    if key:
+        return key
     candidates = [
-        os.path.expanduser("~/.config/deepseek-asr/config"),
+        str(CONFIG / "config"),
         os.path.expanduser("~/.hermes/.env"),
     ]
     for path in candidates:
@@ -353,6 +395,10 @@ def run_daemon(sid):
     started = time.time()
     reason = ""
 
+    try:
+        silence_end = (CONFIG / "ending").read_text().strip() != "release"
+    except (OSError, UnicodeError):
+        silence_end = True
     fd = rec.stdout.fileno()
     try:
         while True:
@@ -363,7 +409,7 @@ def run_daemon(sid):
                 if current.get("deadline"):
                     reason = "松手结束"
                     break
-            r, _, _ = select.select([fd], [], [], 0.1)
+            r, _, _ = select.select([fd], [], [], 0.05)
             if r:
                 chunk = os.read(fd, 65536)
                 if not chunk:
@@ -371,24 +417,28 @@ def run_daemon(sid):
                     break
                 buf += chunk
                 pcm += chunk
+                updated = False
                 while len(buf) >= BYTES_PER_FRAME:
                     frame, buf = buf[:BYTES_PER_FRAME], buf[BYTES_PER_FRAME:]
                     level = frame_dbfs(frame)
                     levels.append(level)
-                    write_level(levels[-WAVE_FRAMES:])
+                    updated = True
                     if noise_floor is None and len(levels) >= CALIB_FRAMES:
                         noise_floor = sorted(levels[:CALIB_FRAMES])[1]
                         log(f"noise_floor={noise_floor:.1f} dBFS")
                     if noise_floor is not None:
-                        thr = max(-45.0, min(-28.0, noise_floor + 12.0))
+                        # 阈值始终高于底噪（避免嘈杂环境下被上限压到低于 noise_floor 导致静音检测失效）
+                        thr = max(-45.0, min(-4.0, noise_floor + 10.0))
                         if level > thr:
                             speech_seen = True
                             quiet_run = 0.0
                         else:
                             quiet_run += FRAME_MS / 1000.0
-                            if speech_seen and quiet_run >= SILENCE_END:
+                            if silence_end and speech_seen and quiet_run >= SILENCE_END:
                                 reason = "静音自动收尾"
                                 break
+                if updated:
+                    write_level(levels[-WAVE_FRAMES:])
             if reason:
                 break
             elapsed = time.time() - started
@@ -420,7 +470,7 @@ def run_daemon(sid):
         current["phase"] = "transcribing"
         save(current)
         if session().get("id") == sid:
-            write_state("transcribing")
+            write_state("transcribing", int(time.time()), sid)
         deadline = current.get("deadline", time.monotonic() + WAIT_SECONDS)
     status, text = transcribe(wav_wrap(pcm), "wav", preferences, deadline)
     with locked():
@@ -452,10 +502,10 @@ def finish(record, status, text=""):
 def cmd_start(tagged=False):
     with locked():
         current = session()
-        if current.get("phase") == "recording" and Path("/proc", str(current["pid"])).exists():
+        if current.get("phase") == "recording" and pid_alive(current.get("pid")):
             return 1 if tagged else 0
         sid = uuid.uuid4().hex
-        record = {"id": sid, "phase": "recording"}
+        record = {"id": sid, "phase": "recording", "started_mono": time.monotonic()}
         Path(OUTF).unlink(missing_ok=True)
         try:
             if not shutil.which("pw-cat"):
@@ -472,7 +522,7 @@ def cmd_start(tagged=False):
         save(record, activate=True)
         if current.get("phase") == "claimed":
             session_path(current["id"]).unlink(missing_ok=True)
-        write_state("recording", int(time.time()))
+        write_state("recording", int(time.time()), sid)
         if tagged:
             print(sid)
     return 0
@@ -489,6 +539,14 @@ def cmd_stop(sid=None):
                 print("err: 没有正在进行的录音")
                 return 1
             sid = current["id"]
+            if current["phase"] in ("recording", "transcribing"):
+                if "pid" in current and not pid_alive(current["pid"]):
+                    finish(current, "err: 录音进程意外退出")
+                elif (current["phase"] == "recording"
+                      and "started_mono" in current
+                      and time.monotonic() - current["started_mono"] < MIN_SECONDS - 0.05):
+                    # 极短按键（<0.25s）直接结束，不空等 daemon 轮询与 pw-cat 退出，避免输入法卡顿
+                    finish(current, "err: 录音太短")
             if current["phase"] != "ready" and time.monotonic() >= deadline:
                 finish(current, "err: 识别超时")
             if current["phase"] == "ready":
@@ -579,6 +637,10 @@ def main(argv):
         print(__doc__)
         return 2
     cmd = argv[1]
+    if cmd == "preview-text":
+        draft = json.load(sys.stdin)
+        print(clean_text(draft["text"], (draft["mode"], draft["aliases"])))
+        return 0
     if cmd == "start":
         return cmd_start(argv[2:] == ["--session"])
     if cmd == "stop":
@@ -591,7 +653,7 @@ def main(argv):
         sid = argv[2]
         try:
             return run_daemon(sid)
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+        except Exception as e:  # noqa: BLE001
             with locked():
                 record = session(sid)
                 if record.get("id") == sid and record["phase"] in ("transcribing", "recording"):

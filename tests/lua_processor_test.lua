@@ -1,0 +1,121 @@
+-- 测试 asr_voice.lua：按键去重、跨上下文松手、带修饰键松手、XWayland 连发限流、残留录音兜底
+local cmds = {}
+local mock_files = {
+  ["/dev/shm/asr-voice/enabled"] = "1\n",
+  ["/dev/shm/asr-voice/state"] = "idle\n",
+}
+local mock_responses = {}
+local mock_time = 1000
+
+local real_open = io.open
+local real_popen = io.popen
+local real_time = os.time
+
+io.open = function(path, mode)
+  if mode == "r" and mock_files[path] ~= nil then
+    local content = mock_files[path]
+    return {
+      read = function(_, fmt)
+        if fmt == "*l" then return (content:match("^([^\n]*)")) end
+        return content
+      end,
+      close = function() end,
+    }
+  end
+  if path == "/dev/shm/asr_voice.log" then
+    return { seek = function() return 0 end, write = function() end, close = function() end }
+  end
+  return nil
+end
+
+io.popen = function(cmd)
+  table.insert(cmds, cmd)
+  local resp = table.remove(mock_responses, 1) or ""
+  return {
+    read = function() return resp end,
+    close = function() return true end,
+  }
+end
+
+os.time = function() return mock_time end
+
+local M = dofile("asr_voice.lua")
+
+local function make_key(r)
+  return { repr = function() return r end }
+end
+
+local function make_env()
+  local commits = {}
+  return {
+    commits = commits,
+    engine = {
+      commit_text = function(_, text) table.insert(commits, text) end,
+    },
+  }
+end
+
+-- 1. Ctrl+F9 / Shift+F9 按下应透传 (kNoop = 2)
+local envA = make_env()
+local envB = make_env()
+assert(M.func(make_key("Control+F9"), envA) == 2)
+assert(M.func(make_key("Shift+F9"), envA) == 2)
+assert(#cmds == 0)
+
+-- 2. 跨上下文松手（envA 按下，envB 松手）且带修饰键，仍应正常 stop 并上屏
+local sid1 = string.rep("a", 32)
+mock_responses = { sid1 .. "\n", "ok\n你好世界\n" }
+assert(M.func(make_key("F9"), envA) == 1)
+-- 长按重复 F9 不再重复调用 start
+assert(M.func(make_key("F9"), envA) == 1)
+assert(#cmds == 1 and cmds[1]:find("start --session", 1, true))
+assert(M.func(make_key("Release+Shift+F9"), envB) == 1)
+assert(#cmds == 2 and cmds[2]:find("stop " .. sid1, 1, true))
+assert(envB.commits[1] == "你好世界")
+
+-- 3. 模拟 XWayland 自动重复风暴：1 秒内连续 10 组 F9 + Release+F9（全为录音太短）
+cmds = {}
+local sid2 = string.rep("b", 32)
+mock_responses = {
+  sid2, "err: 录音太短\n\n",
+  sid2, "err: 录音太短\n\n",
+  sid2, "err: 录音太短\n\n",
+  sid2, "err: 录音太短\n\n",
+}
+for i = 1, 10 do
+  assert(M.func(make_key("F9"), envA) == 1)
+  M.func(make_key("Release+F9"), envA)
+end
+-- 前 3 次执行 start+stop（6 条命令），后面 7 次被限流拦截，不再拉起子进程
+assert(#cmds == 6, "expected 6 commands before throttling, got " .. tostring(#cmds))
+
+-- 2 秒后恢复正常
+mock_time = mock_time + 2
+cmds = {}
+local sid3 = string.rep("c", 32)
+mock_responses = { sid3, "ok\n恢复正常\n" }
+assert(M.func(make_key("F9"), envA) == 1)
+assert(M.func(make_key("Release+F9"), envA) == 1)
+assert(#cmds == 2)
+assert(envA.commits[1] == "恢复正常")
+
+-- 4. 兜底：若 active.down 未置位但 state 残留 recording，松开 F9 仍会触发 stop 关闭浮窗
+cmds = {}
+mock_files["/dev/shm/asr-voice/state"] = "recording\t12345\t" .. sid3 .. "\n"
+mock_responses = { "err: 录音太短\n\n" }
+assert(M.func(make_key("Release+F9"), envB) == 1)
+assert(#cmds == 1 and cmds[1]:find(" stop ", 1, true))
+
+-- 5. M.fini 只取消自己持有的会话
+cmds = {}
+mock_files["/dev/shm/asr-voice/state"] = "idle\n"
+mock_time = mock_time + 2
+mock_responses = { sid3, "" }
+assert(M.func(make_key("F9"), envA) == 1)
+M.fini(envB)
+assert(#cmds == 1) -- envB 不应取消 envA 的会话
+M.fini(envA)
+assert(#cmds == 2 and cmds[2]:find("cancel " .. sid3, 1, true))
+
+io.open, io.popen, os.time = real_open, real_popen, real_time
+print("lua_processor_test: ALL OK")
