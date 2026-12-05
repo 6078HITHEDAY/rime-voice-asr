@@ -2,7 +2,7 @@
 # 卸载/回滚：移除 lua 处理器与配置补丁，保留 helper（要不要删自己决定）
 set -euo pipefail
 
-RIME="$HOME/.config/ibus/rime"
+RIME="${IBUS_RIME_DIR:-$HOME/.config/ibus/rime}"
 BIN="$HOME/.local/bin/asr-voice"
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -17,14 +17,21 @@ for cf in "$RIME"/*.custom.yaml; do
   [ -f "$cf" ] || continue
   grep -q asr_voice "$cf" || continue
   python3 - "$cf" <<'PY'
+from pathlib import Path
 import sys
-p = sys.argv[1]
-lines = open(p, encoding="utf-8").read().splitlines(True)
+
+p = Path(sys.argv[1])
+lines = p.read_text(encoding="utf-8").splitlines(True)
 out = [l for l in lines if "asr_voice" not in l and "DeepSeek ASR" not in l]
 # 收掉可能留下的连续空行
 text = "".join(out).replace("\n\n\n", "\n\n")
-open(p, "w", encoding="utf-8").write(text)
-print("   已清理: " + p)
+bak = Path(str(p) + ".bak-asr")
+if text.strip() in ("", "patch:") and not bak.exists():
+    p.unlink()
+    print("   已移除空补丁文件: " + str(p))
+else:
+    p.write_text(text, encoding="utf-8")
+    print("   已清理: " + str(p))
 PY
 done
 
@@ -55,7 +62,9 @@ PY
 echo "   已删 $EXT_DST（注销重登后彻底消失）"
 
 echo "== 3/3 重建并重启引擎 =="
-rime_deployer --build "$RIME" 2>&1 | grep -v "Error opening db 'essay'" || true
+if command -v rime_deployer >/dev/null 2>&1; then
+  rime_deployer --build "$RIME" 2>&1 | grep -v "Error opening db 'essay'" || true
+fi
 pid="$(pgrep -f 'ibus-engine-[r]ime' | head -1 || true)"
 if [ -n "$pid" ]; then
   kill "$pid" || true
@@ -67,4 +76,4 @@ echo "   当前引擎: $(ibus engine 2>/dev/null || echo '?')"
 
 echo
 echo "helper 仍保留在 $BIN（不会被输入法调用）。要彻底删："
-echo "  rm -f $BIN && rm -rf /dev/shm/asr-voice ~/.local/state/deepseek-asr"
+echo "  rm -f $BIN && rm -rf /dev/shm/asr-voice \"\${XDG_CONFIG_HOME:-\$HOME/.config}/deepseek-asr\" \"\${XDG_DATA_HOME:-\$HOME/.local/share}/deepseek-asr\" \"\${XDG_STATE_HOME:-\$HOME/.local/state}/deepseek-asr\""

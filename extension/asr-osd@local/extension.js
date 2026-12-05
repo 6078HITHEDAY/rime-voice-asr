@@ -6,7 +6,7 @@ import {advance, draw, drawStatusBadge, waveWidth} from './wave.js';
 //        recording<TAB>起始unix秒<TAB>sid[<TAB>静音倒计时秒]
 //        transcribing<TAB>时间戳<TAB>sid
 //        polishing<TAB>时间戳<TAB>sid
-//        done<TAB>字数<TAB>serial[<TAB>摘要[<TAB>1/0]]
+//        done<TAB>字数<TAB>serial[<TAB>1/0]
 //        error<TAB>原因<TAB>serial / idle
 //       /dev/shm/asr-voice/level   最近 32 帧 dBFS（逗号分隔）
 // 输出：/dev/shm/asr-voice/enabled "1"/"0"，Rime 的 lua 处理器据此决定是否生效
@@ -347,7 +347,7 @@ export default class AsrOsd extends Extension {
             hotkey: getStr('hotkey', 'F9') || 'F9',
             osdTheme: getStr('osd-theme', 'gold-dark') || 'gold-dark',
             osdPosition: getStr('osd-position', 'bottom') || 'bottom',
-            osdOffset: Math.max(24, Math.min(300, getInt('osd-offset', 96))),
+            osdOffset: Math.max(32, Math.min(260, getInt('osd-offset', 96))),
             waveBars: Math.max(6, Math.min(12, getInt('wave-bars', 8))),
             height: getInt('height', 34),
             offset: getInt('offset', 48),

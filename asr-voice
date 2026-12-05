@@ -11,7 +11,8 @@
   asr-voice history [--clear] 查看或清空本次会话内存盘历史记录
   asr-voice stats            查看今日及累计识别统计
   asr-voice dict ...         管理独立万象/外部专名词库（status/sync/import/toggle/clear）
-  asr-voice check [--api]    检查系统依赖、配置、Rime 接入及 API 连通性
+  asr-voice devices [--json] 列出可用 PipeWire 音频输入设备
+  asr-voice check [--api] [--json] 检查系统依赖、配置、Rime 接入及 API 连通性
 
 结果文件 /dev/shm/asr-voice/last.out
   第 1 行: ok | err: <原因> | cancelled
@@ -63,7 +64,7 @@ DICTS_DIR = DATADIR / "dicts"
 LEXICON_DB = DATADIR / "lexicon.db"
 WAIT_SECONDS = 18
 MAX_BYTES = 8 * 1024 * 1024
-LOGDIR = os.path.expanduser("~/.local/state/deepseek-asr")
+LOGDIR = str(Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state", "deepseek-asr"))
 LOGF = os.path.join(LOGDIR, "asr-voice.log")
 LOG_MAX = 512 * 1024
 
@@ -156,6 +157,15 @@ def pid_alive(pid):
 
 def ensure_dir():
     os.makedirs(RUNDIR, mode=0o700, exist_ok=True)
+
+
+@contextmanager
+def _file_lock(lock_path):
+    path = Path(lock_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 @contextmanager
@@ -308,6 +318,83 @@ def history_enabled():
         return (CONFIG / "history_enabled").read_text(encoding="utf-8").strip() != "0"
     except (OSError, UnicodeError):
         return True
+
+
+def read_audio_target():
+    try:
+        target = (CONFIG / "audio_target").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
+    if not target or target == "auto":
+        return ""
+    return target
+
+
+def list_audio_sources():
+    pw_dump_bin = shutil.which("pw-dump")
+    selected = read_audio_target()
+    default_source = ""
+    sources = []
+    if not pw_dump_bin:
+        return {
+            "selected": selected,
+            "default_source": default_source,
+            "pw_dump": False,
+            "sources": sources,
+        }
+    try:
+        res = subprocess.run(
+            ["pw-dump"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        data = json.loads(res.stdout) if res.returncode == 0 and res.stdout.strip() else []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        data = []
+
+    if isinstance(data, list):
+        for obj in data:
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("type") == "PipeWire:Interface:Metadata":
+                for item in obj.get("metadata") or []:
+                    if not isinstance(item, dict) or item.get("key") != "default.audio.source":
+                        continue
+                    val = item.get("value")
+                    if isinstance(val, str):
+                        try:
+                            val = json.loads(val)
+                        except ValueError:
+                            val = {}
+                    if isinstance(val, dict) and isinstance(val.get("name"), str):
+                        default_source = val["name"].strip()
+
+        seen = set()
+        for obj in data:
+            if not isinstance(obj, dict):
+                continue
+            props = (obj.get("info") or {}).get("props") or {}
+            if props.get("media.class") not in ("Audio/Source", "Audio/Source/Virtual"):
+                continue
+            name = str(props.get("node.name") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            desc = str(props.get("node.description") or "").strip()
+            nick = str(props.get("node.nick") or "").strip()
+            sources.append({
+                "name": name,
+                "description": desc or nick or name,
+                "nick": nick or desc or name,
+                "is_default": name == default_source,
+            })
+        sources.sort(key=lambda s: (not s["is_default"], s["description"].lower(), s["name"]))
+
+    return {
+        "selected": selected,
+        "default_source": default_source,
+        "pw_dump": True,
+        "sources": sources,
+    }
 
 
 def wav_wrap(pcm):
@@ -522,6 +609,8 @@ def recall_lexicon_terms(text, max_terms=15, db_path=None):
 
         candidate_pys = []
         seen_py = set()
+        poly_entries = []
+        max_candidates = 1200
         for run in runs:
             n = len(run)
             for i in range(n):
@@ -531,33 +620,49 @@ def recall_lexicon_terms(text, max_terms=15, db_path=None):
                     if not all(opts):
                         continue
                     base = [o[0] for o in opts]
-                    combos = [" ".join(base)]
-                    for idx, o in enumerate(opts):
-                        if len(o) > 1 and len(combos) < 4:
-                            alt = list(base)
-                            alt[idx] = o[1]
-                            combos.append(" ".join(alt))
-                    for p in combos:
-                        if p not in seen_py:
-                            seen_py.add(p)
-                            candidate_pys.append(p)
-                            if len(candidate_pys) >= 200:
-                                break
-                if len(candidate_pys) >= 200:
+                    base_py = " ".join(base)
+                    if base_py not in seen_py:
+                        seen_py.add(base_py)
+                        candidate_pys.append(base_py)
+                        if len(candidate_pys) >= max_candidates:
+                            break
+                    if any(len(o) > 1 for o in opts):
+                        poly_entries.append((base, opts))
+                if len(candidate_pys) >= max_candidates:
                     break
-            if len(candidate_pys) >= 200:
+            if len(candidate_pys) >= max_candidates:
                 break
+
+        if len(candidate_pys) < max_candidates:
+            for base, opts in poly_entries:
+                added = 0
+                for idx, o in enumerate(opts):
+                    if len(o) > 1:
+                        alt = list(base)
+                        alt[idx] = o[1]
+                        alt_py = " ".join(alt)
+                        if alt_py not in seen_py:
+                            seen_py.add(alt_py)
+                            candidate_pys.append(alt_py)
+                            added += 1
+                            if len(candidate_pys) >= max_candidates or added >= 3:
+                                break
+                if len(candidate_pys) >= max_candidates:
+                    break
 
         if not candidate_pys:
             return []
 
-        py_ph = ",".join("?" for _ in candidate_pys)
         src_ph = ",".join("?" for _ in enabled_sources)
-        rows = conn.execute(
-            f"SELECT term, weight FROM terms WHERE py IN ({py_ph}) AND source IN ({src_ph}) "
-            f"ORDER BY weight DESC LIMIT 80",
-            [*candidate_pys, *enabled_sources],
-        ).fetchall()
+        rows = []
+        for start in range(0, len(candidate_pys), 300):
+            chunk = candidate_pys[start:start + 300]
+            py_ph = ",".join("?" for _ in chunk)
+            rows.extend(conn.execute(
+                f"SELECT term, weight FROM terms WHERE py IN ({py_ph}) AND source IN ({src_ph}) "
+                f"ORDER BY weight DESC LIMIT 80",
+                [*chunk, *enabled_sources],
+            ).fetchall())
     except sqlite3.Error:
         return []
     finally:
@@ -734,28 +839,33 @@ def load_vocabulary_terms():
         return []
 
 
+def _parse_vocabulary_entries(path):
+    entries = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(entries, list):
+        raise TypeError("词库必须是数组")
+    aliases = {}
+    for entry in entries:
+        term = entry["term"]
+        names = entry["aliases"]
+        if not isinstance(term, str) or not term.strip() or not isinstance(names, list):
+            raise ValueError("词条格式错误")
+        for name in [term, *names]:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("词条为空")
+            if aliases.setdefault(name, term) != term:
+                raise ValueError("别名冲突")
+    return entries, aliases
+
+
 def load_preferences():
     try:
         mode = (CONFIG / "punctuation").read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
         mode = "full"
-    aliases = {}
     try:
-        entries = json.loads((CONFIG / "vocabulary.json").read_text(encoding="utf-8"))
-        if not isinstance(entries, list):
-            raise TypeError("词库必须是数组")
-        for entry in entries:
-            term = entry["term"]
-            names = entry["aliases"]
-            if not isinstance(term, str) or not term.strip() or not isinstance(names, list):
-                raise ValueError("词条格式错误")
-            for name in [term, *names]:
-                if not isinstance(name, str) or not name.strip():
-                    raise ValueError("词条为空")
-                if aliases.setdefault(name, term) != term:
-                    raise ValueError("别名冲突")
+        _, aliases = _parse_vocabulary_entries(CONFIG / "vocabulary.json")
     except FileNotFoundError:
-        pass
+        return mode, {}
     except (KeyError, OSError, ValueError, TypeError) as e:
         log("词库读取失败：" + str(e))
         print("词库读取失败：" + str(e), file=sys.stderr)
@@ -879,27 +989,28 @@ def record_history(text, raw_text, polished, duration_ms, ai_ms):
         return
     try:
         ensure_dir()
-        hf = _history_file()
-        try:
-            items = json.loads(hf.read_text(encoding="utf-8"))
-            if not isinstance(items, list):
+        with _file_lock(Path(RUNDIR, "history.lock")):
+            hf = _history_file()
+            try:
+                items = json.loads(hf.read_text(encoding="utf-8"))
+                if not isinstance(items, list):
+                    items = []
+            except (OSError, ValueError, UnicodeError):
                 items = []
-        except (OSError, ValueError, UnicodeError):
-            items = []
-        items.insert(0, {
-            "ts": int(time.time()),
-            "time": time.strftime("%H:%M:%S"),
-            "text": text,
-            "raw_text": raw_text if polished else "",
-            "polished": bool(polished),
-            "chars": len(text),
-            "duration_ms": int(duration_ms or 0),
-            "ai_ms": int(ai_ms or 0),
-        })
-        items = items[:HISTORY_MAX]
-        tmp = hf.with_suffix(".tmp")
-        tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(hf)
+            items.insert(0, {
+                "ts": int(time.time()),
+                "time": time.strftime("%H:%M:%S"),
+                "text": text,
+                "raw_text": raw_text if polished else "",
+                "polished": bool(polished),
+                "chars": len(text),
+                "duration_ms": int(duration_ms or 0),
+                "ai_ms": int(ai_ms or 0),
+            })
+            items = items[:HISTORY_MAX]
+            tmp = hf.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(hf)
     except OSError:
         pass
 
@@ -914,7 +1025,9 @@ def read_history():
 
 def clear_history():
     try:
-        _history_file().unlink(missing_ok=True)
+        ensure_dir()
+        with _file_lock(Path(RUNDIR, "history.lock")):
+            _history_file().unlink(missing_ok=True)
     except OSError:
         pass
     return []
@@ -923,29 +1036,30 @@ def clear_history():
 def record_stats(duration_ms, used_ai):
     try:
         os.makedirs(LOGDIR, exist_ok=True)
-        sf = _stats_file()
-        today = time.strftime("%Y-%m-%d")
-        try:
-            data = json.loads(sf.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
+        with _file_lock(Path(LOGDIR, "stats.lock")):
+            sf = _stats_file()
+            today = time.strftime("%Y-%m-%d")
+            try:
+                data = json.loads(sf.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    data = {}
+            except (OSError, ValueError, UnicodeError):
                 data = {}
-        except (OSError, ValueError, UnicodeError):
-            data = {}
-        if data.get("today_date") != today:
-            data["today_date"] = today
-            data["today_count"] = 0
-            data["today_ms"] = 0
-            data["today_ai_count"] = 0
-        dur = max(0, int(duration_ms or 0))
-        data["today_count"] = int(data.get("today_count", 0)) + 1
-        data["today_ms"] = int(data.get("today_ms", 0)) + dur
-        data["today_ai_count"] = int(data.get("today_ai_count", 0)) + (1 if used_ai else 0)
-        data["total_count"] = int(data.get("total_count", 0)) + 1
-        data["total_ms"] = int(data.get("total_ms", 0)) + dur
-        data["total_ai_count"] = int(data.get("total_ai_count", 0)) + (1 if used_ai else 0)
-        tmp = sf.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(sf)
+            if data.get("today_date") != today:
+                data["today_date"] = today
+                data["today_count"] = 0
+                data["today_ms"] = 0
+                data["today_ai_count"] = 0
+            dur = max(0, int(duration_ms or 0))
+            data["today_count"] = int(data.get("today_count", 0)) + 1
+            data["today_ms"] = int(data.get("today_ms", 0)) + dur
+            data["today_ai_count"] = int(data.get("today_ai_count", 0)) + (1 if used_ai else 0)
+            data["total_count"] = int(data.get("total_count", 0)) + 1
+            data["total_ms"] = int(data.get("total_ms", 0)) + dur
+            data["total_ai_count"] = int(data.get("total_ai_count", 0)) + (1 if used_ai else 0)
+            tmp = sf.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(sf)
     except OSError:
         pass
 
@@ -1078,9 +1192,21 @@ def run_daemon(sid):
     preferences = load_preferences()
     silence_limit = read_silence_seconds()
     # 注意：pw-record 往 stdout 写的是 AU 容器（.snd 头），必须用 pw-cat --raw 取裸 PCM
+    pw_cmd = [
+        "pw-cat", "--record", "--raw", "--rate", str(RATE),
+        "--channels", str(CHANNELS), "--format", "s16",
+    ]
+    target = read_audio_target()
+    if target:
+        info = list_audio_sources()
+        avail = {s["name"] for s in info.get("sources") or []}
+        if avail and target not in avail:
+            log(f"audio_target unavailable, fallback to default: {target}")
+        else:
+            pw_cmd.extend(["--target", target])
+    pw_cmd.append("-")
     rec = subprocess.Popen(
-        ["pw-cat", "--record", "--raw", "--rate", str(RATE),
-         "--channels", str(CHANNELS), "--format", "s16", "-"],
+        pw_cmd,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
 
@@ -1382,7 +1508,88 @@ def cmd_preview_polish():
     return 0
 
 
-def cmd_check(check_api=False):
+def format_devices_report(info):
+    selected = info.get("selected") or ""
+    sources = info.get("sources") or []
+    lines = ["PipeWire 音频输入设备"]
+    lines.append(f"  当前配置: {selected or '跟随系统默认'}")
+    if not info.get("pw_dump"):
+        lines.append("  ✗ 未找到 pw-dump，无法枚举音频输入设备")
+        return "\n".join(lines)
+    if not sources:
+        lines.append("  ⚠ 未检测到可用 Audio/Source 设备")
+        return "\n".join(lines)
+    for src in sources:
+        marks = []
+        if src.get("is_default"):
+            marks.append("系统默认")
+        if selected and src.get("name") == selected:
+            marks.append("当前选择")
+        badge = f" [{' · '.join(marks)}]" if marks else ""
+        lines.append(f"  {'*' if src.get('is_default') else '-'} {src['description']}{badge}")
+        lines.append(f"      node.name: {src['name']}")
+    return "\n".join(lines)
+
+
+def cmd_devices(force_json=False):
+    info = list_audio_sources()
+    if force_json or not sys.stdout.isatty():
+        print(json.dumps(info, ensure_ascii=False))
+    else:
+        print(format_devices_report(info))
+    return 0
+
+
+def format_check_report(report):
+    key_labels = {
+        "keyring": "系统密钥环（GNOME Keyring）",
+        "config": "本地配置文件",
+        "env": "环境变量 DEEPSEEK_API_KEY",
+        "none": "未配置",
+    }
+    lines = ["asr-voice 环境自检"]
+    lines.append(f"  {'✓' if report.get('pw_cat') else '✗'} 录音组件 pw-cat: {'可用' if report.get('pw_cat') else '缺失（请安装 pipewire-utils）'}")
+    lines.append(f"  {'✓' if report.get('secret_tool') else '⚠'} 密钥环 secret-tool: {'可用' if report.get('secret_tool') else '缺失（将回退 config/环境变量）'}")
+    lines.append(f"  {'✓' if report.get('ffprobe') else '⚠'} 音频探测 ffprobe: {'可用' if report.get('ffprobe') else '缺失（仅影响 Ogg Opus CLI 转写）'}")
+    key_src = report.get("key_source", "none")
+    lines.append(f"  {'✓' if report.get('key_configured') else '✗'} API Key: {key_labels.get(key_src, key_src)}")
+
+    target = report.get("audio_target") or ""
+    if not target:
+        lines.append("  ✓ 麦克风设备: 跟随系统默认")
+    elif report.get("audio_target_available", True):
+        lines.append(f"  ✓ 麦克风设备: {target}（在线）")
+    else:
+        lines.append(f"  ⚠ 麦克风设备: {target}（离线，录音时将自动回退系统默认）")
+
+    if report.get("vocabulary_ok"):
+        lines.append(f"  ✓ 自定义词库: {report.get('vocabulary_count', 0)} 条")
+    else:
+        lines.append(f"  ✗ 自定义词库异常: {report.get('vocabulary_error') or '格式错误'}")
+
+    lex = report.get("lexicon") or {}
+    if lex.get("installed"):
+        lines.append(f"  ✓ 万象/外部词库: 已启用 {lex.get('enabled_terms', 0)} / {lex.get('total_terms', 0)} 条（单字 {lex.get('char_count', 0)}）")
+    else:
+        lines.append("  - 万象/外部词库: 未安装（可在首选项一键同步或导入）")
+
+    schemas = report.get("rime_patched_schemas") or []
+    lines.append(
+        f"  {'✓' if report.get('rime_lua_installed') else '✗'} Rime Lua 处理器: "
+        + (f"已安装（已打补丁方案：{', '.join(schemas) or '无'}）" if report.get("rime_lua_installed") else "未安装，请运行 install.sh")
+    )
+    lines.append(f"  {'✓' if report.get('rime_running') else '⚠'} ibus-engine-rime: {'运行中' if report.get('rime_running') else '未检测到活跃进程'}")
+
+    api = report.get("api_test")
+    if api is not None:
+        if api.get("ok"):
+            lines.append(f"  ✓ API 连通性 ({api.get('model')}): 正常 ({api.get('latency_ms')} ms)")
+        else:
+            lines.append(f"  ✗ API 连通性 ({api.get('model')}): 失败 - {api.get('error')}")
+    return "\n".join(lines)
+
+
+def cmd_check(check_api=False, force_json=False):
     key, key_source = read_config_with_source()
     rime_dir = Path(os.environ.get("IBUS_RIME_DIR") or (Path.home() / ".config/ibus/rime"))
     lua_ok = (rime_dir / "lua/asr_voice.lua").is_file()
@@ -1405,17 +1612,21 @@ def cmd_check(check_api=False):
     vocab_count = 0
     vocab_err = ""
     try:
-        vpath = CONFIG / "vocabulary.json"
-        if vpath.exists():
-            entries = json.loads(vpath.read_text(encoding="utf-8"))
-            if isinstance(entries, list):
-                vocab_count = len(entries)
-            else:
-                vocab_ok = False
-                vocab_err = "词库格式错误"
-    except (OSError, ValueError, UnicodeError) as e:
+        entries, _ = _parse_vocabulary_entries(CONFIG / "vocabulary.json")
+        vocab_count = len(entries)
+    except FileNotFoundError:
+        vocab_count = 0
+    except (KeyError, OSError, ValueError, TypeError, UnicodeError) as e:
         vocab_ok = False
         vocab_err = str(e)
+
+    audio_target = read_audio_target()
+    audio_target_available = True
+    if audio_target:
+        src_info = list_audio_sources()
+        avail = {s["name"] for s in src_info.get("sources") or []}
+        if avail:
+            audio_target_available = audio_target in avail
 
     api_result = None
     if check_api:
@@ -1456,6 +1667,8 @@ def cmd_check(check_api=False):
         "ffprobe": bool(shutil.which("ffprobe")),
         "key_configured": bool(key),
         "key_source": key_source,
+        "audio_target": audio_target,
+        "audio_target_available": audio_target_available,
         "vocabulary_ok": vocab_ok,
         "vocabulary_count": vocab_count,
         "vocabulary_error": vocab_err,
@@ -1465,7 +1678,10 @@ def cmd_check(check_api=False):
         "rime_running": rime_running,
         "api_test": api_result,
     }
-    print(json.dumps(report, ensure_ascii=False))
+    if force_json or not sys.stdout.isatty():
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(format_check_report(report))
     return 0
 
 
@@ -1500,6 +1716,9 @@ def main(argv):
         print(__doc__)
         return 2
     cmd = argv[1]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
     if cmd == "preview-text":
         draft = json.load(sys.stdin)
         print(clean_text(draft["text"], (draft["mode"], draft["aliases"])))
@@ -1515,8 +1734,10 @@ def main(argv):
         return 0
     if cmd == "dict":
         return cmd_dict(argv[2:])
+    if cmd == "devices":
+        return cmd_devices("--json" in argv[2:])
     if cmd == "check":
-        return cmd_check("--api" in argv[2:])
+        return cmd_check("--api" in argv[2:], "--json" in argv[2:])
     if cmd == "start":
         return cmd_start(argv[2:] == ["--session"])
     if cmd == "stop":

@@ -9,7 +9,6 @@ import {advance, draw, drawStatusBadge, waveWidth} from './wave.js';
 // 严格遵守 GNOME 扩展规范：模块顶层不实例化 GI 对象，关闭窗口时释放全部定时器与子进程。
 
 import Adw from 'gi://Adw';
-import Gdk from 'gi://Gdk';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
@@ -291,7 +290,7 @@ function addApiKeyGroup(page, window, tracker) {
             return;
         setBusy(true);
         testBtn.label = '测试中…';
-        runHelper(['check', '--api'], null, tracker, cancellable, (err, res) => {
+        runHelper(['check', '--api', '--json'], null, tracker, cancellable, (err, res) => {
             testBtn.label = '测试连接';
             setBusy(false);
             if (err) {
@@ -352,6 +351,7 @@ function buildGeneralPage(settings, window, tracker) {
         title: '通用',
         icon_name: 'preferences-system-symbolic',
     });
+    const cancellable = tracker.trackCancellable(new Gio.Cancellable());
 
     const mainGroup = new Adw.PreferencesGroup({
         title: '语音输入',
@@ -380,6 +380,80 @@ function buildGeneralPage(settings, window, tracker) {
         }
     });
     mainGroup.add(hotkeyRow);
+
+    const savedMic = readConfig('audio_target', '').trim();
+    let micValues = [savedMic && savedMic !== 'auto' ? savedMic : ''];
+    let populatingMic = false;
+    const micRow = new Adw.ComboRow({
+        title: '录音麦克风',
+        subtitle: '默认跟随系统输入设备',
+        model: Gtk.StringList.new([
+            micValues[0] ? `已保存（${micValues[0]}）` : '跟随系统默认',
+        ]),
+        selected: 0,
+    });
+    const refreshMicBtn = new Gtk.Button({
+        icon_name: 'view-refresh-symbolic',
+        valign: Gtk.Align.CENTER,
+        tooltip_text: '刷新麦克风列表',
+    });
+    micRow.add_suffix?.(refreshMicBtn);
+    micRow.connect('notify::selected', () => {
+        if (populatingMic)
+            return;
+        const chosen = micValues[micRow.selected] ?? '';
+        try {
+            writeConfig('audio_target', chosen);
+        } catch (e) {
+            window.add_toast(new Adw.Toast({title: String(e.message)}));
+        }
+    });
+
+    function loadMicDevices(notifyUser = false) {
+        refreshMicBtn.sensitive = false;
+        runHelper(['devices', '--json'], null, tracker, cancellable, (err, res) => {
+            refreshMicBtn.sensitive = true;
+            if (err || !res?.ok) {
+                if (notifyUser)
+                    window.add_toast(new Adw.Toast({title: '读取麦克风列表失败：' + (err?.message || '未知错误')}));
+                return;
+            }
+            try {
+                const info = JSON.parse(res.stdout);
+                const sources = Array.isArray(info.sources) ? info.sources : [];
+                const rawSaved = info.selected || readConfig('audio_target', '').trim();
+                const saved = rawSaved === 'auto' ? '' : rawSaved;
+                const def = sources.find(s => s.is_default || s.name === info.default_source);
+                const labels = [def ? `跟随系统默认（${def.nick || def.description}）` : '跟随系统默认'];
+                const values = [''];
+                for (const src of sources) {
+                    labels.push(src.description || src.nick || src.name);
+                    values.push(src.name);
+                }
+                if (saved && !values.includes(saved)) {
+                    labels.push(`已断开（${saved}）`);
+                    values.push(saved);
+                }
+                populatingMic = true;
+                try {
+                    micValues = values;
+                    micRow.model = Gtk.StringList.new(labels);
+                    micRow.selected = Math.max(0, values.indexOf(saved));
+                } finally {
+                    populatingMic = false;
+                }
+                if (notifyUser)
+                    window.add_toast(new Adw.Toast({title: `已检测到 ${sources.length} 个音频输入设备`}));
+            } catch (_e) {
+                if (notifyUser)
+                    window.add_toast(new Adw.Toast({title: '麦克风列表解析失败'}));
+            }
+        });
+    }
+
+    refreshMicBtn.connect('clicked', () => loadMicDevices(true));
+    mainGroup.add(micRow);
+    loadMicDevices(false);
 
     const ending = new Adw.ComboRow({
         title: '录音结束方式',
@@ -667,10 +741,12 @@ function buildAppearancePage(settings, window, tracker) {
         applyPreviewTheme();
         try {
             const cancellable = tracker.trackCancellable(new Gio.Cancellable());
-            const proc = Gio.Subprocess.new(
-                ['pw-cat', '--record', '--raw', '--rate', '16000', '--channels', '1', '--format', 's16', '-'],
-                Gio.SubprocessFlags.STDOUT_PIPE
-            );
+            const target = readConfig('audio_target', '').trim();
+            const argv = ['pw-cat', '--record', '--raw', '--rate', '16000', '--channels', '1', '--format', 's16'];
+            if (target && target !== 'auto')
+                argv.push('--target', target);
+            argv.push('-');
+            const proc = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE);
             tracker.trackProc(proc);
             micProc = proc;
             const stream = new Gio.DataInputStream({base_stream: proc.get_stdout_pipe()});
@@ -1055,6 +1131,7 @@ function buildTextPage(_settings, window, tracker) {
 
     const rows = [];
     let dirty = false;
+    let vocabLoadFailed = false;
     const addBtn = new Gtk.Button({label: '新增', valign: Gtk.Align.CENTER});
     const saveBtn = new Gtk.Button({label: '保存', valign: Gtk.Align.CENTER});
     const vocabActions = new Gtk.Box({spacing: 8, valign: Gtk.Align.CENTER});
@@ -1065,7 +1142,11 @@ function buildTextPage(_settings, window, tracker) {
     function setDirty(state) {
         dirty = state;
         saveBtn.css_classes = state ? ['suggested-action'] : [];
-        vocab.description = state ? '有未保存的修改' : '';
+        saveBtn.sensitive = !vocabLoadFailed || state;
+        if (state)
+            vocab.description = '有未保存的修改';
+        else if (!vocabLoadFailed)
+            vocab.description = '';
     }
 
     const sample = new Adw.EntryRow({title: '词库试写'});
@@ -1297,8 +1378,9 @@ function buildTextPage(_settings, window, tracker) {
             addEntry(entry.term, entry.aliases, false);
         setDirty(false);
     } catch (e) {
-        vocab.description = '词库读取失败，请检查 ' + getConfigDir() + '/vocabulary.json：' + e.message;
-        return page;
+        vocabLoadFailed = true;
+        saveBtn.sensitive = false;
+        vocab.description = `词库读取失败（修正 ${getConfigDir()}/vocabulary.json 或新增词条后保存可恢复）：${e.message}`;
     }
 
     addBtn.connect('clicked', () => addEntry('', [], true));
@@ -1319,6 +1401,7 @@ function buildTextPage(_settings, window, tracker) {
                 return {term, aliases};
             });
             writeConfig('vocabulary.json', JSON.stringify(entries, null, 2));
+            vocabLoadFailed = false;
             setDirty(false);
             window.add_toast(new Adw.Toast({title: '词库已保存'}));
         } catch (e) {
@@ -1497,7 +1580,7 @@ function buildHistoryDiagPage(_settings, window, tracker) {
                 statsRow.subtitle = '暂无统计数据';
             }
         });
-        runHelper(['check'], null, tracker, cancellable, (_err, res) => {
+        runHelper(['check', '--json'], null, tracker, cancellable, (_err, res) => {
             if (res?.ok) {
                 try {
                     renderCheck(JSON.parse(res.stdout));
@@ -1509,7 +1592,7 @@ function buildHistoryDiagPage(_settings, window, tracker) {
     runCheckBtn.connect('clicked', () => {
         runCheckBtn.sensitive = false;
         runCheckBtn.label = '检查中…';
-        runHelper(['check'], null, tracker, cancellable, (_err, res) => {
+        runHelper(['check', '--json'], null, tracker, cancellable, (_err, res) => {
             runCheckBtn.sensitive = true;
             runCheckBtn.label = '运行环境检查';
             if (res?.ok) {

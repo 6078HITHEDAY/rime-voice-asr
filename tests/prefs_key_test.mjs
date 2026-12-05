@@ -4,6 +4,16 @@ import {readFileSync} from 'node:fs';
 // 离线测试桩：验证 prefs.js 的 4 页签结构、密钥环读写、快捷键同步、AI 纠错与词库、生命周期清理
 const writtenFiles = {};
 const existingFiles = {};
+const helperCalls = [];
+let mockDevicesPayload = {
+    selected: '',
+    default_source: 'alsa_input.default_mic',
+    pw_dump: true,
+    sources: [
+        {name: 'alsa_input.default_mic', description: 'Built-in Mic', nick: 'Built-in Mic', is_default: true},
+        {name: 'alsa_input.usb_mic', description: 'USB Studio Mic', nick: 'USB Mic', is_default: false},
+    ],
+};
 let keyringValue = null;
 const secretCalls = [];
 let schemaInitCount = 0;
@@ -20,7 +30,11 @@ const GLib = {
     get_user_config_dir() { return '/tmp/test-config'; },
     get_home_dir() { return '/tmp/test-home'; },
     build_filenamev(parts) { return parts.join('/'); },
-    file_test(path) { return Object.hasOwn(existingFiles, path); },
+    file_test(path, flag) {
+        if (flag === 2)
+            return path.endsWith('/.local/bin/asr-voice');
+        return Object.hasOwn(existingFiles, path);
+    },
     file_get_contents(path) { return [true, new TextEncoder().encode(existingFiles[path])]; },
     mkdir_with_parents() { return 0; },
     file_set_contents(path, contents) { writtenFiles[path] = contents; return true; },
@@ -45,6 +59,37 @@ const Gio = {
     IOErrorEnum: {CANCELLED: 19},
     SettingsBindFlags: {DEFAULT: 0},
     SubprocessFlags: {STDIN_PIPE: 1, STDOUT_PIPE: 2, STDERR_PIPE: 4},
+    Subprocess: {
+        new(argv) {
+            const args = argv.slice(1);
+            helperCalls.push(args);
+            return {
+                force_exit() {},
+                get_successful() { return true; },
+                communicate_utf8_async(_stdin, cancellable, cb) {
+                    if (cancellable?.is_cancelled())
+                        return;
+                    let stdout = '{}';
+                    if (args[0] === 'devices') {
+                        stdout = JSON.stringify(mockDevicesPayload);
+                    } else if (args[0] === 'dict' && args[1] === 'status') {
+                        stdout = JSON.stringify({installed: false, char_count: 0, total_terms: 0, enabled_terms: 0, sources: []});
+                    } else if (args[0] === 'history') {
+                        stdout = '[]';
+                    } else if (args[0] === 'stats') {
+                        stdout = JSON.stringify({today_count: 0, today_ms: 0, total_count: 0, total_ms: 0, estimated_cost_rmb: 0});
+                    } else if (args[0] === 'check') {
+                        stdout = JSON.stringify({pw_cat: true, secret_tool: true, key_source: 'keyring', rime_lua_installed: true, rime_patched_schemas: [], rime_running: true, vocabulary_count: 0, lexicon: {enabled_terms: 0}});
+                    }
+                    this._stdout = stdout;
+                    cb(this, {ok: true});
+                },
+                communicate_utf8_finish() {
+                    return [true, this._stdout || '{}', ''];
+                },
+            };
+        },
+    },
 };
 
 const Secret = {
@@ -110,7 +155,6 @@ const Gtk = {
     SearchEntry: class extends Widget { constructor(p = {}) { super({text: '', ...p}); } },
     StringList: {new(items) { return items; }},
 };
-const Gdk = {};
 
 const Adw = {
     PreferencesPage: class extends Widget {},
@@ -206,7 +250,7 @@ assert.equal(storeCall.password, 'sk-deepseek-secret-001');
 assert.equal(ui.clearBtn.sensitive, true);
 assert.match(ui.toasts.at(-1), /已加密保存/);
 
-// 4. 快捷键切换写入配置与运行时路径
+// 4. 快捷键切换写入配置与运行时路径；麦克风列表加载、断连保留与切换写盘
 const voiceGroup = ui.generalPage.children.find(g => g.title === '语音输入');
 const hotkeyRow = voiceGroup.children[1];
 hotkeyRow.selected = 2; // F10
@@ -214,6 +258,14 @@ hotkeyRow.emit('notify::selected');
 assert.equal(settingsStore.hotkey, 'F10');
 assert.equal(writtenFiles['/tmp/test-config/deepseek-asr/hotkey'], 'F10');
 assert.equal(writtenFiles['/dev/shm/asr-voice/hotkey'], 'F10');
+
+const micRow = voiceGroup.children[2];
+assert.equal(micRow.title, '录音麦克风');
+assert.equal(micRow.model[0], '跟随系统默认（Built-in Mic）');
+assert.equal(micRow.model[2], 'USB Studio Mic');
+micRow.selected = 2;
+micRow.emit('notify::selected');
+assert.equal(writtenFiles['/tmp/test-config/deepseek-asr/audio_target'], 'alsa_input.usb_mic');
 
 // 5. AI 纠错模式与自定义词库（支持空别名与多分隔符归一化）
 const aiGroup = ui.textPage.children.find(g => g.title.includes('AI 自动纠错'));
@@ -252,6 +304,27 @@ ui.clearBtn.emit('clicked');
 assert.equal(keyringValue, null);
 assert.equal(ui.entry.text, '');
 assert.equal(ui.clearBtn.sensitive, false);
+ui.window.emit('close-request');
+assert.equal(activeSources.size, 0);
+
+// 7. vocabulary.json 损坏时不阻塞 dict status 加载，且防止误点保存覆盖原文件；新增词条后恢复可保存
+helperCalls.length = 0;
+existingFiles['/tmp/test-config/deepseek-asr/vocabulary.json'] = '{corrupt json';
+mockDevicesPayload.selected = 'alsa_input.offline_usb';
+ui = openPrefs();
+assert.ok(helperCalls.some(c => c[0] === 'dict' && c[1] === 'status'), '损坏的 vocabulary.json 不应阻塞 dict status');
+const brokenMicRow = ui.generalPage.children.find(g => g.title === '语音输入').children[2];
+assert.ok(brokenMicRow.model.some(item => item.includes('已断开（alsa_input.offline_usb）')));
+const brokenVocabGroup = ui.textPage.children.find(g => g.title === '自定义词库');
+const [brokenAddBtn, brokenSaveBtn] = brokenVocabGroup.headerSuffix.children;
+assert.match(brokenVocabGroup.description, /词库读取失败/);
+assert.equal(brokenSaveBtn.sensitive, false);
+brokenAddBtn.emit('clicked');
+assert.equal(brokenSaveBtn.sensitive, true);
+const addedRow = brokenVocabGroup.children.find(c => c instanceof Adw.ExpanderRow);
+addedRow.children[0].text = 'DeepSeek';
+brokenSaveBtn.emit('clicked');
+assert.deepEqual(JSON.parse(writtenFiles['/tmp/test-config/deepseek-asr/vocabulary.json']), [{term: 'DeepSeek', aliases: []}]);
 ui.window.emit('close-request');
 assert.equal(activeSources.size, 0);
 

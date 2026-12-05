@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+extension/asr-osd@local/schemas/gschemas.compiled
+*.bak-asr
+*.swp
+*~
+.DS_Store

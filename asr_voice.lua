@@ -40,6 +40,8 @@ local active = {
   key = nil,
   repeat_sec = 0,
   short_streak = 0,
+  cancelled = false,
+  throttled = false,
 }
 
 local cached_hotkey = "F9"
@@ -126,16 +128,27 @@ local function is_trigger_release(repr, keyname)
   return repr == ("Release+" .. keyname) or repr:match("^Release%+.+%+" .. esc .. "$") ~= nil
 end
 
+local function is_escape_press(repr)
+  return repr == "Escape" or repr == "Lock+Escape"
+end
+
 local function stop_and_commit(sid, env)
   local args = sid and ("stop " .. sid) or "stop"
   local result = command(args, STOP_TIMEOUT)
   local text = result:match("^ok\n(.+)$")
-  if text and voice_enabled() then
-    active.short_streak = 0
-    env.engine:commit_text(text)
-    log("commit bytes=" .. #text)
+  if text then
+    if voice_enabled() then
+      active.short_streak = 0
+      active.throttled = false
+      env.engine:commit_text(text)
+      log("commit bytes=" .. #text)
+    else
+      log("drop disabled bytes=" .. #text)
+    end
     return
   end
+  local summary = result == "" and "timeout/empty" or result:gsub("[\r\n]+", " "):sub(1, 120)
+  log("stop result=" .. summary)
   if result:find("录音太短", 1, true) then
     local now = os.time()
     if now - active.repeat_sec <= 1 then
@@ -146,12 +159,36 @@ local function stop_and_commit(sid, env)
     active.repeat_sec = now
   else
     active.short_streak = 0
+    active.throttled = false
   end
 end
 
 function M.func(key, env)
   local repr = key:repr() or ""
   local trigger = get_hotkey()
+
+  if is_escape_press(repr) then
+    if active.down then
+      if not active.cancelled then
+        local sid = active.sid
+        active.sid = nil
+        active.cancelled = true
+        if sid then
+          command("cancel " .. sid, START_TIMEOUT)
+          log("cancel esc sid=" .. sid)
+        elseif is_recording_state() then
+          command("cancel", START_TIMEOUT)
+          log("cancel esc fallback")
+        end
+      end
+      return kAccepted
+    elseif is_recording_state() and voice_enabled() then
+      command("cancel", START_TIMEOUT)
+      log("cancel esc state")
+      return kAccepted
+    end
+    return kNoop
+  end
 
   if is_trigger_press(repr, trigger) then
     if active.down then return kAccepted end
@@ -160,12 +197,22 @@ function M.func(key, env)
     local now = os.time()
     if active.short_streak >= 3 and now - active.repeat_sec <= 1 then
       active.repeat_sec = now
+      if not active.throttled then
+        active.throttled = true
+        log("throttle short_streak=" .. tostring(active.short_streak))
+      end
       return kAccepted
     end
+    active.throttled = false
+    active.cancelled = false
     active.down = true
     active.owner = env
     active.key = trigger
-    active.sid = command("start --session", START_TIMEOUT):match("^([0-9a-f]+)$")
+    local raw = command("start --session", START_TIMEOUT)
+    active.sid = raw:match("^([0-9a-f]+)$")
+    if not active.sid then
+      log("start failed key=" .. trigger .. " out=" .. raw:gsub("[\r\n]+", " "):sub(1, 80))
+    end
     return kAccepted
   end
 
@@ -173,12 +220,17 @@ function M.func(key, env)
   if is_trigger_release(repr, release_key) then
     if active.down then
       local sid = active.sid
-      active.down, active.sid, active.owner, active.key = false, nil, nil, nil
+      local was_cancelled = active.cancelled
+      active.down, active.sid, active.owner, active.key, active.cancelled = false, nil, nil, nil, false
+      if was_cancelled then
+        return kAccepted
+      end
       if sid or is_recording_state() then
         if voice_enabled() then
           stop_and_commit(sid, env)
         else
           command(sid and ("cancel " .. sid) or "cancel", START_TIMEOUT)
+          log("cancel disabled sid=" .. tostring(sid))
         end
       end
       return kAccepted
@@ -192,10 +244,13 @@ function M.func(key, env)
 end
 
 function M.fini(env)
-  if active.owner == env and active.sid then
+  if active.owner == env then
     local sid = active.sid
-    active.down, active.sid, active.owner, active.key = false, nil, nil, nil
-    command("cancel " .. sid, START_TIMEOUT)
+    active.down, active.sid, active.owner, active.key, active.cancelled = false, nil, nil, nil, false
+    if sid then
+      command("cancel " .. sid, START_TIMEOUT)
+      log("cancel fini sid=" .. sid)
+    end
   end
 end
 

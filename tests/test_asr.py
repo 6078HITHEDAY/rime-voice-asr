@@ -444,12 +444,32 @@ time.sleep(8)
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = self.api["cmd_check"](False)
+            rc = self.api["cmd_check"](False, True)
         self.assertEqual(rc, 0)
         report = json.loads(buf.getvalue())
         self.assertIn("pw_cat", report)
         self.assertIn("lexicon", report)
         self.assertIn("key_source", report)
+        self.assertIn("audio_target", report)
+
+        # 词库别名冲突应在 cmd_check 中准确报出
+        (self.root / "vocabulary.json").write_text(json.dumps([
+            {"term": "Foo", "aliases": ["同音"]},
+            {"term": "Bar", "aliases": ["同音"]},
+        ]))
+        buf_bad = io.StringIO()
+        with contextlib.redirect_stdout(buf_bad):
+            self.api["cmd_check"](False, True)
+        bad_report = json.loads(buf_bad.getvalue())
+        self.assertFalse(bad_report["vocabulary_ok"])
+        self.assertIn("冲突", bad_report["vocabulary_error"])
+
+        # TTY 模式下 cmd_check 输出可读中文摘要
+        buf_tty = io.StringIO()
+        buf_tty.isatty = lambda: True
+        with contextlib.redirect_stdout(buf_tty):
+            self.api["cmd_check"](False, False)
+        self.assertIn("asr-voice 环境自检", buf_tty.getvalue())
 
         pbuf = io.StringIO()
         fake_stdin = io.StringIO(json.dumps({
@@ -464,6 +484,125 @@ time.sleep(8)
         pout = json.loads(pbuf.getvalue())
         self.assertEqual(pout["raw_cleaned"], "嗯把分支合并")
         self.assertFalse(pout["used_ai"])
+
+    def test_long_sentence_phonetic_recall_reaches_tail(self):
+        ddir = self.root / "data/dicts"
+        ddir.mkdir(parents=True)
+        (ddir / "zi.dict.yaml").write_text(
+            "---\nname: zi\n...\n"
+            "今\tjīn\t1000\n天\ttiān\t1000\n我\twǒ\t1000\n们\tmen\t1000\n"
+            "讨\ttǎo\t1000\n论\tlùn\t1000\n测\tcè\t1000\n试\tshì\t1000\n"
+            "万\twàn\t1000\n象\txiàng\t1000\n向\txiàng\t900\n",
+            encoding="utf-8",
+        )
+        (ddir / "mingren.dict.yaml").write_text(
+            "---\nname: mingren\n...\n"
+            "万象\twàn xiàng\t5000\n",
+            encoding="utf-8",
+        )
+        self.api["rebuild_lexicon_db"]()
+        # 超过 80 字的长句把专词放在末尾，不能因前部候选截断而漏召回
+        long_prefix = "今天我们讨论测试" * 12
+        recalled = self.api["recall_lexicon_terms"](long_prefix + "万向", max_terms=10)
+        self.assertIn("万象", recalled)
+
+    def test_audio_sources_enumeration_and_target_fallback(self):
+        dump_payload = [
+            {
+                "type": "PipeWire:Interface:Metadata",
+                "metadata": [
+                    {
+                        "key": "default.audio.source",
+                        "value": json.dumps({"name": "alsa_input.mic_default"}),
+                    }
+                ],
+            },
+            {
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Source",
+                        "node.name": "alsa_input.mic_usb",
+                        "node.description": "USB Condenser Mic",
+                        "node.nick": "USB Mic",
+                    }
+                }
+            },
+            {
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Source",
+                        "node.name": "alsa_input.mic_default",
+                        "node.description": "Built-in Digital Mic",
+                        "node.nick": "Digital Mic",
+                    }
+                }
+            },
+            {
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Sink",
+                        "node.name": "alsa_output.speaker",
+                        "node.description": "Speaker",
+                    }
+                }
+            },
+        ]
+        (self.root / "audio_target").write_text("alsa_input.mic_usb\n", encoding="utf-8")
+        with patch("shutil.which", return_value="/usr/bin/pw-dump"), \
+             patch("subprocess.run", return_value=subprocess.CompletedProcess(["pw-dump"], 0, stdout=json.dumps(dump_payload), stderr="")):
+            info = self.api["list_audio_sources"]()
+            self.assertEqual(info["selected"], "alsa_input.mic_usb")
+            self.assertEqual(info["default_source"], "alsa_input.mic_default")
+            self.assertEqual([s["name"] for s in info["sources"]], ["alsa_input.mic_default", "alsa_input.mic_usb"])
+            self.assertTrue(info["sources"][0]["is_default"])
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(self.api["cmd_devices"](True), 0)
+            self.assertEqual(json.loads(buf.getvalue())["sources"][1]["name"], "alsa_input.mic_usb")
+
+        # 验证 run_daemon 在目标在线时附带 --target，目标离线时回退默认设备
+        seen_cmds = []
+
+        class FakeProc:
+            def __init__(self):
+                r_fd, w_fd = os.pipe()
+                os.close(w_fd)
+                self.stdout = os.fdopen(r_fd, "rb")
+            def terminate(self):
+                pass
+            def wait(self, timeout=None):
+                return 0
+            def kill(self):
+                pass
+
+        def fake_popen(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            return FakeProc()
+
+        sid = "a" * 32
+        self.api["save"]({"id": sid, "phase": "recording"}, activate=True)
+        with patch.object(self.api["subprocess"], "Popen", side_effect=fake_popen), \
+             patch.dict(self.api, {"list_audio_sources": lambda: info}):
+            self.api["run_daemon"](sid)
+        self.assertIn("--target", seen_cmds[0])
+        self.assertIn("alsa_input.mic_usb", seen_cmds[0])
+
+        (self.root / "audio_target").write_text("alsa_input.missing_mic\n", encoding="utf-8")
+        self.api["save"]({"id": sid, "phase": "recording"}, activate=True)
+        with patch.object(self.api["subprocess"], "Popen", side_effect=fake_popen), \
+             patch.dict(self.api, {"list_audio_sources": lambda: info}):
+            self.api["run_daemon"](sid)
+        self.assertNotIn("--target", seen_cmds[1])
+
+    def test_history_and_stats_locks_and_xdg_state_dir(self):
+        self.api["record_history"]("第一条", "第一条", False, 1000, 0)
+        self.api["record_stats"](1000, False)
+        self.assertTrue((self.root / "history.lock").exists())
+        self.assertTrue((Path(self.api["LOGDIR"]) / "stats.lock").exists())
+        with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "custom_state")}):
+            fresh = runpy.run_path(str(SOURCE))["main"].__globals__
+            self.assertEqual(fresh["LOGDIR"], str(self.root / "custom_state/deepseek-asr"))
 
 
 if __name__ == "__main__":
