@@ -7,16 +7,34 @@
       <description>关闭后按触发快捷键不再录音，按键直接透传给当前应用。</description>
     </key>
     <key name="hotkey" type="s">
+      <choices>
+        <choice value="F8"/>
+        <choice value="F9"/>
+        <choice value="F10"/>
+        <choice value="F11"/>
+        <choice value="F12"/>
+        <choice value="Pause"/>
+        <choice value="Scroll_Lock"/>
+      </choices>
       <default>'F9'</default>
       <summary>触发快捷键</summary>
       <description>按住说话的快捷键名称（如 F8、F9、F10、F11、F12、Pause、Scroll_Lock）。</description>
     </key>
     <key name="osd-theme" type="s">
+      <choices>
+        <choice value="gold-dark"/>
+        <choice value="obsidian"/>
+        <choice value="system"/>
+      </choices>
       <default>'gold-dark'</default>
       <summary>浮层外观主题</summary>
       <description>可选 gold-dark（暗金胶囊）、obsidian（极简深黑）、system（跟随系统明暗）。</description>
     </key>
     <key name="osd-position" type="s">
+      <choices>
+        <choice value="bottom"/>
+        <choice value="top"/>
+      </choices>
       <default>'bottom'</default>
       <summary>浮层显示位置</summary>
       <description>可选 bottom（屏幕下方）或 top（屏幕上方）。</description>

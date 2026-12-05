@@ -95,10 +95,17 @@ for name in schemas:
 PY
 
 echo "== 4/6 安装 GNOME 扩展（浮层 + 快捷键总开关）=="
-EXT_SRC="$SRC/extension/asr-osd@local"
-EXT_DST="$HOME/.local/share/gnome-shell/extensions/asr-osd@local"
+EXT_UUID="asr-osd@myflycat.github.com"
+LEGACY_UUID="asr-osd@local"
+EXT_SRC="$SRC/extension/$EXT_UUID"
+EXT_DST="$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
+LEGACY_DST="$HOME/.local/share/gnome-shell/extensions/$LEGACY_UUID"
 if [ -d "$EXT_SRC" ]; then
   mkdir -p "$HOME/.local/share/gnome-shell/extensions"
+  if [ -d "$LEGACY_DST" ]; then
+    rm -rf "$LEGACY_DST"
+    echo "   已清理旧版扩展目录: $LEGACY_DST"
+  fi
   rm -rf "$EXT_DST"
   cp -a "$EXT_SRC" "$EXT_DST"
   # gjs.guide 规范：schema 编译在扩展自己的 schemas/ 里，getSettings() 优先用它
@@ -124,21 +131,27 @@ if [ -d "$EXT_SRC" ]; then
 import ast
 import subprocess
 
-uuid = "asr-osd@local"
+uuid = "asr-osd@myflycat.github.com"
+legacy_uuid = "asr-osd@local"
 get = subprocess.run(["gsettings", "get", "org.gnome.shell", "enabled-extensions"],
                      capture_output=True, text=True)
 try:
     lst = ast.literal_eval(get.stdout.strip())
 except Exception:
     lst = []
-if uuid in lst:
-    print("   已在 enabled-extensions 中")
-else:
-    lst.append(uuid)
-    val = "[" + ", ".join("'%s'" % x for x in lst) + "]"
+new_lst = [x for x in lst if x != legacy_uuid]
+if uuid not in new_lst:
+    new_lst.append(uuid)
+if new_lst != lst:
+    val = "[" + ", ".join("'%s'" % x for x in new_lst) + "]"
     subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions", val],
                    check=True)
-    print("   已加入 enabled-extensions: " + uuid)
+    if legacy_uuid in lst:
+        print("   已从 enabled-extensions 移除旧版: " + legacy_uuid)
+    if uuid not in lst:
+        print("   已加入 enabled-extensions: " + uuid)
+else:
+    print("   已在 enabled-extensions 中")
 PY
   echo "   扩展装到 $EXT_DST"
   mkdir -p /dev/shm/asr-voice
@@ -171,7 +184,7 @@ echo "   当前引擎: $(ibus engine 2>/dev/null || echo '?')"
 cat <<'TIP'
 
 装好了。用法：在任意输入框里按住快捷键（默认 F9）说话，松开后文字自动纠错上屏；录音中按 Esc 可取消。
-首选项配置：gnome-extensions prefs asr-osd@local（或在扩展管理器打开 ASR Voice 首选项）
+首选项配置：gnome-extensions prefs asr-osd@myflycat.github.com（或在扩展管理器打开 ASR Voice 首选项）
 失败排查：
   asr-voice check                                  # 诊断依赖、密钥与 Rime 接入
   asr-voice devices                                # 查看可用 PipeWire 麦克风设备

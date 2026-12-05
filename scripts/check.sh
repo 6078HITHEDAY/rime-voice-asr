@@ -11,7 +11,7 @@ echo "==> 2/6 Shell 语法检查"
 bash -n install.sh uninstall.sh scripts/check.sh
 
 echo "==> 3/6 GSettings schema 严格校验"
-glib-compile-schemas --strict --dry-run extension/asr-osd@local/schemas
+glib-compile-schemas --strict --dry-run extension/asr-osd@myflycat.github.com/schemas
 
 echo "==> 4/6 Python 单元测试"
 python3 -m unittest discover -s tests -v

@@ -1,5 +1,5 @@
 {
-  "uuid": "asr-osd@local",
+  "uuid": "asr-osd@myflycat.github.com",
   "name": "ASR Voice",
   "description": "DeepSeek 语音输入与 Flash AI 自动纠错：可自定义快捷键按住说话，支持万象专名词库召回与自适应胶囊状态浮层。",
   "shell-version": ["45", "46", "47", "48", "49", "50", "51"],

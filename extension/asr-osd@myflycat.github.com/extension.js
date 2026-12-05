@@ -1,6 +1,6 @@
 import {HOTKEY_OPTIONS, resolveTheme} from './theme.js';
 import {advance, draw, drawStatusBadge, waveWidth} from './wave.js';
-// asr-osd@local —— 语音输入胶囊浮层 + 快捷键总开关
+// asr-osd@myflycat.github.com —— 语音输入胶囊浮层 + 快捷键总开关
 //
 // 输入：/dev/shm/asr-voice/state   单行 tab 分隔，由 asr-voice helper 写
 //        recording<TAB>起始unix秒<TAB>sid[<TAB>静音倒计时秒]
@@ -113,6 +113,17 @@ export default class AsrOsd extends Extension {
         });
 
         this._decoder = new TextDecoder();
+        this._encoder = new TextEncoder();
+        this._cancellable = new Gio.Cancellable();
+        this._stateFile = Gio.File.new_for_path(STATE_FILE);
+        this._levelFile = Gio.File.new_for_path(LEVEL_FILE);
+        this._enabledFile = Gio.File.new_for_path(ENABLED_FILE);
+        this._hotkeyFile = Gio.File.new_for_path(HOTKEY_FILE);
+        this._sessionFile = Gio.File.new_for_path(`${RUNDIR}/session.json`);
+        this._state = {kind: 'idle', extra: '', serial: '', detail: '', flag: ''};
+        this._stateReading = false;
+        this._stateQueued = false;
+        this._levelReading = false;
         this._levels = [];
         this._barSmooth = new Array(this._cfg.waveBars).fill(0);
         this._lastKey = 'idle';
@@ -158,13 +169,10 @@ export default class AsrOsd extends Extension {
             this._monitorId = this._monitor.connect('changed', (_mon, file, otherFile) => {
                 const name = file?.get_basename();
                 const other = otherFile?.get_basename();
-                if (name === 'state' || other === 'state') {
-                    try {
-                        this._tick();
-                    } catch (e) {
-                        console.error(e, 'asr-osd monitor tick failed');
-                    }
-                }
+                if (name === 'state' || other === 'state')
+                    this._refreshState(true);
+                else if ((name === 'level' || other === 'level') && this._state?.kind === 'recording')
+                    this._refreshLevels();
             });
         } catch (e) {
             console.error(e, 'asr-osd monitor_directory failed, falling back to polling');
@@ -177,7 +185,11 @@ export default class AsrOsd extends Extension {
     }
 
     disable() {
-        this._writeEnabled('0');
+        this._writeEnabled('0', true);
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
 
         this._stopTimer();
         if (this._monitor) {
@@ -212,6 +224,16 @@ export default class AsrOsd extends Extension {
         this._badge = null;
         this._settings = null;
         this._decoder = null;
+        this._encoder = null;
+        this._stateFile = null;
+        this._levelFile = null;
+        this._enabledFile = null;
+        this._hotkeyFile = null;
+        this._sessionFile = null;
+        this._state = null;
+        this._stateReading = false;
+        this._stateQueued = false;
+        this._levelReading = false;
         this._levels = null;
         this._barSmooth = null;
         this._cfg = null;
@@ -279,29 +301,58 @@ export default class AsrOsd extends Extension {
 
     // ---------------------------------------------------------------- 开关与快捷键同步
 
-    _writeEnabled(value) {
+    _writeTextAsync(file, text, cancellable, errContext) {
+        if (!file || !this._encoder)
+            return;
+        GLib.mkdir_with_parents(RUNDIR, 0o700);
+        const bytes = new GLib.Bytes(this._encoder.encode(String(text)));
+        file.replace_contents_bytes_async(
+            bytes,
+            null,
+            false,
+            Gio.FileCreateFlags.REPLACE_DESTINATION,
+            cancellable,
+            (f, res) => {
+                try {
+                    f.replace_contents_finish(res);
+                } catch (e) {
+                    if (!cancellable?.is_cancelled())
+                        console.error(e, errContext);
+                }
+            }
+        );
+    }
+
+    _writeEnabled(value, onDisable = false) {
         const v = (value === undefined || value === null)
             ? (this._settings && this._settings.get_boolean('voice-enabled') ? '1' : '0')
             : String(value);
         if (v === this._enabledValue)
             return;
 
-        try {
-            GLib.mkdir_with_parents(RUNDIR, 0o700);
-            GLib.file_set_contents(ENABLED_FILE, v);
-            this._enabledValue = v;
-            if (v === '0' && GLib.file_test(`${RUNDIR}/session.json`, GLib.FileTest.EXISTS)) {
-                const [ok, bytes] = GLib.file_get_contents(`${RUNDIR}/session.json`);
-                if (ok) {
-                    const {id, phase} = JSON.parse(this._decode(bytes));
+        this._enabledValue = v;
+        this._writeTextAsync(
+            this._enabledFile,
+            v,
+            onDisable ? null : this._cancellable,
+            'asr-osd 写 enabled 失败'
+        );
+        if (v === '0' && this._sessionFile) {
+            this._sessionFile.load_contents_async(null, (f, res) => {
+                try {
+                    const [ok, bytes] = f.load_contents_finish(res);
+                    if (!ok)
+                        return;
+                    const {id, phase} = JSON.parse(new TextDecoder().decode(bytes));
                     const helper = `${GLib.get_home_dir()}/.local/bin/asr-voice`;
                     if (phase !== 'claimed' && /^[a-f0-9]{32}$/.test(id) &&
                         GLib.file_test(helper, GLib.FileTest.IS_EXECUTABLE))
-                        GLib.spawn_async(null, [helper, 'cancel', id], null, 0, null);
+                        Gio.Subprocess.new([helper, 'cancel', id], Gio.SubprocessFlags.NONE);
+                } catch (e) {
+                    if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+                        console.error(e, 'asr-osd 取消活跃会话失败');
                 }
-            }
-        } catch (e) {
-            console.error(e, 'asr-osd 写 enabled 失败');
+            });
         }
     }
 
@@ -310,13 +361,8 @@ export default class AsrOsd extends Extension {
         const hotkey = HOTKEY_OPTIONS.includes(raw) ? raw : 'F9';
         if (hotkey === this._hotkeyValue)
             return;
-        try {
-            GLib.mkdir_with_parents(RUNDIR, 0o700);
-            GLib.file_set_contents(HOTKEY_FILE, hotkey);
-            this._hotkeyValue = hotkey;
-        } catch (e) {
-            console.error(e, 'asr-osd 写 hotkey 失败');
-        }
+        this._hotkeyValue = hotkey;
+        this._writeTextAsync(this._hotkeyFile, hotkey, this._cancellable, 'asr-osd 写 hotkey 失败');
     }
 
     // ---------------------------------------------------------------- 配置
@@ -338,21 +384,16 @@ export default class AsrOsd extends Extension {
                 release: 0.22,
             };
         }
-        const getStr = (k, def) => (typeof s.get_string === 'function' ? s.get_string(k) : def);
-        const getInt = (k, def) => {
-            const val = s.get_int(k);
-            return val === undefined ? def : val;
-        };
         return {
-            hotkey: getStr('hotkey', 'F9') || 'F9',
-            osdTheme: getStr('osd-theme', 'gold-dark') || 'gold-dark',
-            osdPosition: getStr('osd-position', 'bottom') || 'bottom',
-            osdOffset: Math.max(32, Math.min(260, getInt('osd-offset', 96))),
-            waveBars: Math.max(6, Math.min(12, getInt('wave-bars', 8))),
-            height: getInt('height', 34),
-            offset: getInt('offset', 48),
-            divisor: Math.max(12, getInt('divisor', 34)),
-            gate: getInt('gate', -50),
+            hotkey: s.get_string('hotkey') || 'F9',
+            osdTheme: s.get_string('osd-theme') || 'gold-dark',
+            osdPosition: s.get_string('osd-position') || 'bottom',
+            osdOffset: Math.max(32, Math.min(260, s.get_int('osd-offset'))),
+            waveBars: Math.max(6, Math.min(12, s.get_int('wave-bars'))),
+            height: s.get_int('height'),
+            offset: s.get_int('offset'),
+            divisor: Math.max(12, s.get_int('divisor')),
+            gate: s.get_int('gate'),
             attack: s.get_double('attack'),
             release: s.get_double('release'),
         };
@@ -366,41 +407,81 @@ export default class AsrOsd extends Extension {
         return this._decoder.decode(bytes);
     }
 
-    _readState() {
-        try {
-            const [ok, data] = GLib.file_get_contents(STATE_FILE);
-            if (!ok)
-                return {kind: 'idle', extra: '', serial: '', detail: '', flag: ''};
-            const text = this._decode(data).trim();
-            if (!text)
-                return {kind: 'idle', extra: '', serial: '', detail: '', flag: ''};
-            const parts = text.split('\t');
-            return {
-                kind: parts[0],
-                extra: parts.length > 1 ? parts[1] : '',
-                serial: parts.length > 2 ? parts[2] : '',
-                detail: parts.length > 3 ? parts[3] : '',
-                flag: parts.length > 4 ? parts[4] : '',
-            };
-        } catch (_e) {
+    _parseState(bytes) {
+        const text = this._decode(bytes).trim();
+        if (!text)
             return {kind: 'idle', extra: '', serial: '', detail: '', flag: ''};
-        }
+        const parts = text.split('\t');
+        return {
+            kind: parts[0],
+            extra: parts.length > 1 ? parts[1] : '',
+            serial: parts.length > 2 ? parts[2] : '',
+            detail: parts.length > 3 ? parts[3] : '',
+            flag: parts.length > 4 ? parts[4] : '',
+        };
     }
 
-    _readLevels() {
-        try {
-            const [ok, data] = GLib.file_get_contents(LEVEL_FILE);
-            if (!ok)
-                return [];
-            const text = this._decode(data).trim();
-            if (!text)
-                return [];
-            return text.split(',')
-                .map(v => parseFloat(v))
-                .filter(v => !Number.isNaN(v));
-        } catch (_e) {
+    _parseLevels(bytes) {
+        const text = this._decode(bytes).trim();
+        if (!text)
             return [];
+        return text.split(',')
+            .map(v => parseFloat(v))
+            .filter(v => !Number.isNaN(v));
+    }
+
+    _refreshState(triggerApply = true) {
+        if (!this._stateFile || !this._box)
+            return;
+        if (this._stateReading) {
+            this._stateQueued = true;
+            return;
         }
+        this._stateReading = true;
+        let sync = true;
+        const cancellable = this._cancellable;
+        this._stateFile.load_contents_async(cancellable, (f, res) => {
+            this._stateReading = false;
+            if (cancellable?.is_cancelled() || !this._box)
+                return;
+            try {
+                const [ok, bytes] = f.load_contents_finish(res);
+                this._state = ok
+                    ? this._parseState(bytes)
+                    : {kind: 'idle', extra: '', serial: '', detail: '', flag: ''};
+            } catch (e) {
+                if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+                    console.error(e, 'asr-osd 读 state 失败');
+                this._state = {kind: 'idle', extra: '', serial: '', detail: '', flag: ''};
+            }
+            if (this._state.kind === 'recording')
+                this._refreshLevels();
+            if (triggerApply || !sync)
+                this._applyState();
+            if (this._stateQueued) {
+                this._stateQueued = false;
+                this._refreshState(true);
+            }
+        });
+        sync = false;
+    }
+
+    _refreshLevels() {
+        if (!this._levelFile || !this._box || this._levelReading)
+            return;
+        this._levelReading = true;
+        const cancellable = this._cancellable;
+        this._levelFile.load_contents_async(cancellable, (f, res) => {
+            this._levelReading = false;
+            if (cancellable?.is_cancelled() || !this._box)
+                return;
+            try {
+                const [ok, bytes] = f.load_contents_finish(res);
+                this._levels = ok ? this._parseLevels(bytes) : [];
+            } catch (_e) {
+                this._levels = [];
+            }
+        });
     }
 
     // ---------------------------------------------------------------- 布局（跟随当前显示器）
@@ -482,8 +563,7 @@ export default class AsrOsd extends Extension {
             return;
         const wasVisible = this._box.visible && !this._hiding;
         this._hiding = false;
-        if (typeof this._box.remove_all_transitions === 'function')
-            this._box.remove_all_transitions();
+        this._box.remove_all_transitions();
         this._setTexts(text, subText);
         if (!wasVisible)
             this._box.translation_y = this._cfg?.osdPosition === 'top' ? -8 : 8;
@@ -506,8 +586,7 @@ export default class AsrOsd extends Extension {
             return;
         }
         this._hiding = true;
-        if (typeof this._box.remove_all_transitions === 'function')
-            this._box.remove_all_transitions();
+        this._box.remove_all_transitions();
         this._box.ease({
             opacity: 0,
             translation_y: this._cfg?.osdPosition === 'top' ? -6 : 6,
@@ -526,8 +605,17 @@ export default class AsrOsd extends Extension {
     _tick() {
         if (!this._box)
             return;
+        this._refreshState(false);
+        if (this._state?.kind === 'recording')
+            this._refreshLevels();
+        this._applyState();
+    }
 
-        const st = this._readState();
+    _applyState() {
+        if (!this._box || !this._state)
+            return;
+
+        const st = this._state;
         const nowUs = GLib.get_monotonic_time();
         const now = nowUs / 1000000;
         const dtSec = Math.min(0.25, Math.max(0.01, (nowUs - this._lastTickUs) / 1000000));
@@ -542,7 +630,6 @@ export default class AsrOsd extends Extension {
 
         // 只有录音中显示波形
         if (st.kind === 'recording') {
-            this._levels = this._readLevels();
             advance(this._levels, this._barSmooth, cfg, dtSec);
             if (!this._wave.visible)
                 this._wave.show();

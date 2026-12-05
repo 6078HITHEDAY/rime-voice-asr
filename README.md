@@ -64,7 +64,7 @@ sequenceDiagram
 | --- | --- | --- |
 | Rime 处理器 | [`asr_voice.lua`](asr_voice.lua) | 监听快捷键，管理会话，提交文字 |
 | Helper | [`asr-voice`](asr-voice) | 录音、静音检测、调用 ASR 和纠错接口、管理词库 |
-| GNOME 扩展 | [`extension/asr-osd@local/`](extension/asr-osd@local) | 绘制浮层，提供首选项，维护总开关和快捷键 |
+| GNOME 扩展 | [`extension/asr-osd@myflycat.github.com/`](extension/asr-osd@myflycat.github.com) | 绘制浮层，提供首选项，维护总开关和快捷键 |
 
 ## 环境要求
 
@@ -91,7 +91,7 @@ bash install.sh
 1. 检查依赖，把 helper 安装到 `~/.local/bin/asr-voice`。
 2. 把 `asr_voice.lua` 复制到 Rime 的 `lua/` 目录。
 3. 找出当前启用的 Rime 方案，在对应的 `<schema>.custom.yaml` 中写入 `lua_processor@*asr_voice` 补丁。首次修改前会备份为 `.bak-asr`。
-4. 安装并启用 GNOME 扩展 `asr-osd@local`，编译 GSettings schema。
+4. 安装并启用 GNOME 扩展 `asr-osd@myflycat.github.com`，编译 GSettings schema。
 5. 重新部署 Rime，并重启 `ibus-engine-rime`。
 
 > [!IMPORTANT]
@@ -108,7 +108,7 @@ IBUS_RIME_DIR=/path/to/rime bash install.sh
 打开首选项，在「通用」页签中填写并保存 API Key：
 
 ```bash
-gnome-extensions prefs asr-osd@local
+gnome-extensions prefs asr-osd@myflycat.github.com
 ```
 
 程序按以下顺序读取 API Key：
@@ -197,7 +197,7 @@ asr-voice stats                    查看今日与累计用量
 <summary><b>安装后按快捷键没有反应，也没有浮层</b></summary>
 
 - Wayland 下首次安装扩展后，必须注销并重新登录。
-- 运行 `gnome-extensions info asr-osd@local`，确认扩展已启用；再到首选项中确认「启用语音输入」已打开。
+- 运行 `gnome-extensions info asr-osd@myflycat.github.com`，确认扩展已启用；再到首选项中确认「启用语音输入」已打开。
 - 运行 `asr-voice check`，确认 Rime Lua 处理器已安装、已打补丁，且 `ibus-engine-rime` 正在运行。
 
 </details>
@@ -238,9 +238,13 @@ XWayland 下长按可能产生连续的按键重复。短时间内多次出现�
 .
 ├── asr-voice                      # Python helper（可执行，无 .py 后缀）
 ├── asr_voice.lua                  # Rime lua_processor
-├── extension/asr-osd@local/
+├── docs/
+│   ├── gnome-extension-guidelines.md  # GNOME 扩展开发、审核规范与注意事项
+│   └── protocol-and-architecture.md   # 跨进程通信协议、状态机与测试架构
+├── extension/asr-osd@myflycat.github.com/
 │   ├── extension.js               # Shell 浮层与总开关
-│   ├── prefs.js                   # Libadwaita 首选项
+│   ├── prefs.js                   # Libadwaita 首选项入口
+│   ├── prefs/                     # 分页首选项模块（通用 / 外观 / 文本词库 / 诊断）
 │   ├── theme.js / wave.js         # 浮层与预览共用的主题和波形绘制
 │   ├── metadata.json
 │   └── schemas/                   # GSettings schema
@@ -253,6 +257,8 @@ XWayland 下长按可能产生连续的按键重复。短时间内多次出现�
 ├── install.sh
 └── uninstall.sh
 ```
+
+更多技术细节可参考：[架构与跨进程通信协议](docs/protocol-and-architecture.md) · [GNOME 扩展规范与注意事项](docs/gnome-extension-guidelines.md)。
 
 ### 运行测试
 
@@ -268,7 +274,7 @@ bash scripts/check.sh
 
 ```bash
 bash install.sh
-gnome-extensions prefs asr-osd@local
+gnome-extensions prefs asr-osd@myflycat.github.com
 ```
 
 在真实输入框中按住快捷键再松开，确认文字只上屏一次，且浮层回到空闲状态。

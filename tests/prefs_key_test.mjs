@@ -124,9 +124,20 @@ const Secret = {
 };
 
 class Widget {
-    constructor(props = {}) { Object.assign(this, props); this._h = {}; this.children = []; }
-    connect(sig, cb) { (this._h[sig] ||= []).push(cb); }
-    emit(sig, ...args) { for (const cb of this._h[sig] || []) cb(this, ...args); }
+    constructor(props = {}) { Object.assign(this, props); this._h = {}; this._byId = new Map(); this._nextId = 1; this.children = []; }
+    connect(sig, cb) {
+        const id = this._nextId++;
+        (this._h[sig] ||= []).push({id, cb});
+        this._byId.set(id, sig);
+        return id;
+    }
+    disconnect(id) {
+        const sig = this._byId.get(id);
+        if (!sig) return;
+        this._byId.delete(id);
+        this._h[sig] = (this._h[sig] || []).filter(item => item.id !== id);
+    }
+    emit(sig, ...args) { for (const item of (this._h[sig] || []).slice()) item.cb(this, ...args); }
     add(child) { this.children.push(child); }
     append(child) { this.children.push(child); }
     remove(child) {
@@ -141,6 +152,7 @@ class Widget {
     queue_draw() {}
 }
 
+const cssProviders = new Set();
 const Gtk = {
     Align: {CENTER: 2},
     Orientation: {VERTICAL: 1},
@@ -154,6 +166,24 @@ const Gtk = {
     Adjustment: class extends Widget {},
     SearchEntry: class extends Widget { constructor(p = {}) { super({text: '', ...p}); } },
     StringList: {new(items) { return items; }},
+    CssProvider: class { load_from_string(s) { this.css = s; } },
+    StyleContext: {
+        add_provider_for_display(_d, p) { cssProviders.add(p); },
+        remove_provider_for_display(_d, p) { cssProviders.delete(p); },
+    },
+    FileDialog: class {
+        open(_w, _c, cb) { cb(this, {}); }
+        open_finish() { return {get_path: () => null}; }
+    },
+};
+
+const styleManagerHandlers = new Map();
+let nextStyleId = 1;
+const styleManager = {
+    dark: true,
+    connect(sig, cb) { const id = nextStyleId++; styleManagerHandlers.set(id, {sig, cb}); return id; },
+    disconnect(id) { styleManagerHandlers.delete(id); },
+    emit(sig) { for (const item of styleManagerHandlers.values()) if (item.sig === sig) item.cb(this); },
 };
 
 const Adw = {
@@ -168,6 +198,7 @@ const Adw = {
     ExpanderRow: class extends Widget {},
     SpinRow: class extends Widget {},
     Toast: class { constructor(p = {}) { Object.assign(this, p); } },
+    StyleManager: { get_default: () => styleManager },
 };
 
 const settingsStore = {
@@ -183,12 +214,16 @@ const settingsStore = {
     attack: 0.6,
     release: 0.22,
 };
+const settingsHandlers = new Map();
+let nextSettingsId = 1;
 
 class ExtensionPreferences {
     getSettings() {
         return {
             bind() {},
             reset() {},
+            connect(sig, cb) { const id = nextSettingsId++; settingsHandlers.set(id, {sig, cb}); return id; },
+            disconnect(id) { settingsHandlers.delete(id); },
             get_int: k => settingsStore[k] ?? 34,
             get_boolean: k => settingsStore[k] ?? true,
             get_string: k => settingsStore[k] ?? '',
@@ -201,10 +236,16 @@ class ExtensionPreferences {
 }
 
 const stripImports = src => src.replace(/^import\b[\s\S]*?;\s*$/gm, '');
-const themeSrc = readFileSync(new URL('../extension/asr-osd@local/theme.js', import.meta.url), 'utf8').replaceAll('export ', '');
-const waveSrc = stripImports(readFileSync(new URL('../extension/asr-osd@local/wave.js', import.meta.url), 'utf8')).replaceAll('export ', '');
-const prefsSrc = stripImports(readFileSync(new URL('../extension/asr-osd@local/prefs.js', import.meta.url), 'utf8')).replace('export default class', 'class');
-const AsrOsdPreferences = eval(themeSrc + '\n' + waveSrc + '\n' + prefsSrc + '\nAsrOsdPreferences');
+const loadModule = rel => stripImports(readFileSync(new URL(rel, import.meta.url), 'utf8')).replaceAll('export ', '');
+const themeSrc = loadModule('../extension/asr-osd@myflycat.github.com/theme.js');
+const waveSrc = loadModule('../extension/asr-osd@myflycat.github.com/wave.js');
+const commonSrc = loadModule('../extension/asr-osd@myflycat.github.com/prefs/common.js');
+const generalSrc = loadModule('../extension/asr-osd@myflycat.github.com/prefs/generalPage.js');
+const appearSrc = loadModule('../extension/asr-osd@myflycat.github.com/prefs/appearancePage.js');
+const textSrc = loadModule('../extension/asr-osd@myflycat.github.com/prefs/textPage.js');
+const diagSrc = loadModule('../extension/asr-osd@myflycat.github.com/prefs/diagPage.js');
+const prefsSrc = stripImports(readFileSync(new URL('../extension/asr-osd@myflycat.github.com/prefs.js', import.meta.url), 'utf8')).replace('export default class', 'class');
+const AsrOsdPreferences = eval([themeSrc, waveSrc, commonSrc, generalSrc, appearSrc, textSrc, diagSrc, prefsSrc, 'AsrOsdPreferences'].join('\n'));
 
 // 0. 审核规则：模块导入阶段不得创建 Secret.Schema 等 GI 对象
 assert.equal(schemaInitCount, 0, '模块顶层不应实例化 Secret.Schema');
@@ -212,6 +253,8 @@ assert.equal(schemaInitCount, 0, '模块顶层不应实例化 Secret.Schema');
 function openPrefs() {
     const toasts = [];
     const window = new Widget();
+    window.set_default_size = () => {};
+    window.get_display = () => ({get_clipboard: () => ({set() {}})});
     window.add_toast = t => toasts.push(t.title);
     window.pages = [];
     window.add = p => window.pages.push(p);
@@ -286,7 +329,17 @@ const savedVocab = JSON.parse(writtenFiles['/tmp/test-config/deepseek-asr/vocabu
 assert.deepEqual(savedVocab, [{term: 'PipeWire', aliases: ['派普维尔', '派普威尔', '派维尔']}]);
 assert.equal(newRow.children[1].text, '派普维尔｜派普威尔｜派维尔');
 
-// 词库试写触发防抖定时器并在关闭窗口后清理全部资源
+// 词库试写触发防抖定时器并在关闭窗口后清理全部资源；切换页签时暂停预览动画
+ui.window.visible_page = ui.generalPage;
+ui.window.emit('notify::visible-page');
+assert.equal(activeSources.size, 0, '切换到非外观页签时应暂停 33ms 预览定时器');
+ui.window.visible_page = ui.appearPage;
+ui.window.emit('notify::visible-page');
+assert.equal(activeSources.size, 1, '切回外观页签时应恢复预览定时器');
+assert.equal(cssProviders.size, 1);
+assert.equal(styleManagerHandlers.size, 1);
+assert.equal(settingsHandlers.size, 1);
+
 const sampleEntry = vocabGroup.children[0];
 sampleEntry.text = '试写防抖测试';
 sampleEntry.emit('notify::text');
@@ -294,6 +347,9 @@ assert.ok(activeSources.size >= 2, '应包含波形定时器与词库防抖定�
 ui.window.emit('close-request');
 assert.equal(storeCall.cancellable.is_cancelled(), true);
 assert.equal(activeSources.size, 0, '关闭窗口后所有 GLib 定时器必须移除');
+assert.equal(cssProviders.size, 0, '关闭窗口后应移除 CssProvider');
+assert.equal(styleManagerHandlers.size, 0, '关闭窗口后应断开 StyleManager 信号');
+assert.equal(settingsHandlers.size, 0, '关闭窗口后应断开 Settings 信号');
 assert.equal(ui.window._settings, null, '关闭窗口后应释放 _settings 引用');
 
 // 6. 重新打开自动回显密钥，清除后清空

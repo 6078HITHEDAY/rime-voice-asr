@@ -36,23 +36,24 @@ PY
 done
 
 echo "== 2.5/3 移除 GNOME 扩展 =="
-EXT_DST="$HOME/.local/share/gnome-shell/extensions/asr-osd@local"
-rm -rf "$EXT_DST"
+EXT_DST="$HOME/.local/share/gnome-shell/extensions/asr-osd@myflycat.github.com"
+LEGACY_DST="$HOME/.local/share/gnome-shell/extensions/asr-osd@local"
+rm -rf "$EXT_DST" "$LEGACY_DST"
 dconf reset -f /org/gnome/shell/extensions/asr-osd/ 2>/dev/null || true
 python3 - <<'PY'
 import ast
 import subprocess
 
-uuid = "asr-osd@local"
+uuids = {"asr-osd@myflycat.github.com", "asr-osd@local"}
 get = subprocess.run(["gsettings", "get", "org.gnome.shell", "enabled-extensions"],
                      capture_output=True, text=True)
 try:
     lst = ast.literal_eval(get.stdout.strip())
 except Exception:
     lst = []
-if uuid in lst:
-    lst = [x for x in lst if x != uuid]
-    val = "[" + ", ".join("'%s'" % x for x in lst) + "]"
+new_lst = [x for x in lst if x not in uuids]
+if new_lst != lst:
+    val = "[" + ", ".join("'%s'" % x for x in new_lst) + "]"
     subprocess.run(["gsettings", "set", "org.gnome.shell", "enabled-extensions", val],
                    check=True)
     print("   已从 enabled-extensions 移除")

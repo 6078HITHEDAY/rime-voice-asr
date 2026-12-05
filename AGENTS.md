@@ -13,7 +13,7 @@
 
 ## 主要目录
 
-- 根目录直接存放 Python、Lua 入口及部署脚本。`extension/asr-osd@local/` 是可直接安装的 GNOME 扩展，`tests/` 存放三种语言的离线测试。
+- 根目录直接存放 Python、Lua 入口及部署脚本。`extension/asr-osd@myflycat.github.com/` 是可直接安装的 GNOME 扩展，`tests/` 存放三种语言的离线测试。
 - 持久配置位于 `${XDG_CONFIG_HOME:-~/.config}/deepseek-asr/`。词库源文件与索引分别位于 `${XDG_DATA_HOME:-~/.local/share}/deepseek-asr/` 下的 `dicts/` 和 `lexicon.db`。排查按键和提交问题看 `/dev/shm/asr_voice.log`，排查录音和网络问题看 `~/.local/state/deepseek-asr/asr-voice.log`。
 
 ## 开发命令
@@ -23,12 +23,12 @@
 ```bash
 python3 -m py_compile asr-voice
 bash -n install.sh && bash -n uninstall.sh
-glib-compile-schemas --strict --dry-run extension/asr-osd@local/schemas
+glib-compile-schemas --strict --dry-run extension/asr-osd@myflycat.github.com/schemas
 python3 asr-voice check                    # 本机环境自检
 python3 asr-voice transcribe sample.wav    # 实际转写，需要 API Key 和网络
 ```
 
-桌面联调时运行 `bash install.sh`。它复制 helper 到 `~/.local/bin/asr-voice`，给 Rime 方案打补丁、重建并重启引擎，在扩展安装目录编译 schema。Wayland 首次安装扩展后需注销重登。用 `gnome-extensions prefs asr-osd@local` 配置密钥与快捷键。`bash uninstall.sh` 保留 helper，且仅清理默认 Rime 目录，安装时若指定了 `IBUS_RIME_DIR` 则需另行处理该目录。
+桌面联调时运行 `bash install.sh`。它复制 helper 到 `~/.local/bin/asr-voice`，给 Rime 方案打补丁、重建并重启引擎，在扩展安装目录编译 schema。Wayland 首次安装扩展后需注销重登。用 `gnome-extensions prefs asr-osd@myflycat.github.com` 配置密钥与快捷键。`bash uninstall.sh` 保留 helper，且仅清理默认 Rime 目录，安装时若指定了 `IBUS_RIME_DIR` 则需另行处理该目录。
 
 ## 代码约定与常用模式
 

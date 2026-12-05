@@ -24,8 +24,23 @@ let settingsCbs = [];
 let NOW_US = Date.now() * 1000;
 const Cairo = {Operator: {CLEAR: 0}, LineCap: {ROUND: 1}, LineJoin: {ROUND: 1}};
 const monitors = [];
+class Cancellable {
+  constructor() { this._cancelled = false; }
+  cancel() { this._cancelled = true; }
+  is_cancelled() { return this._cancelled; }
+}
 const Gio = {
+  Cancellable,
+  FileCreateFlags: {REPLACE_DESTINATION: 2},
   FileMonitorFlags: {NONE: 0},
+  IOErrorEnum: {CANCELLED: 19, NOT_FOUND: 1},
+  SubprocessFlags: {NONE: 0},
+  Subprocess: {
+    new(argv) {
+      calls.cancel = argv;
+      return {};
+    },
+  },
   Settings: class {
     get_string() { return 'prefer-dark'; }
     connect() { return 1; }
@@ -34,6 +49,7 @@ const Gio = {
   File: {
     new_for_path(path) {
       return {
+        path,
         monitor_directory() {
           const m = {
             path, cancelled: false, disconnected: false, _cb: null,
@@ -45,6 +61,36 @@ const Gio = {
           monitors.push(m);
           return m;
         },
+        load_contents_async(cancellable, cb) {
+          if (cancellable?.is_cancelled())
+            return;
+          cb(this, {path});
+        },
+        load_contents_finish() {
+          if (path.endsWith('/session.json')) {
+            if (!Object.hasOwn(files, path)) {
+              const err = new Error('not found');
+              err.matches = (_dom, code) => code === Gio.IOErrorEnum.NOT_FOUND;
+              throw err;
+            }
+            return [true, new TextEncoder().encode(files[path])];
+          }
+          if (path.endsWith('/level')) {
+            if (!LEVEL) return [false, new Uint8Array()];
+            return [true, new TextEncoder().encode(LEVEL)];
+          }
+          if (STATE === null) return [false, new Uint8Array()];
+          return [true, new TextEncoder().encode(STATE)];
+        },
+        replace_contents_bytes_async(bytes, _etag, _backup, _flags, cancellable, cb) {
+          if (cancellable?.is_cancelled())
+            return;
+          files[path] = new TextDecoder().decode(bytes.get_data());
+          cb(this, {ok: true});
+        },
+        replace_contents_finish() {
+          return [true, ''];
+        },
       };
     },
   },
@@ -52,6 +98,7 @@ const Gio = {
 const GLib = {
   PRIORITY_DEFAULT: 0, PRIORITY_DEFAULT_IDLE: 200, SOURCE_CONTINUE: true, SOURCE_REMOVE: false,
   _timers: [],
+  Bytes: class { constructor(data) { this._data = data; } get_data() { return this._data; } },
   get_home_dir() { return "/home/myxcat"; },
   timeout_add(p, ms, cb) { this._timers.push(cb); return this._timers.length; },
   Source: {
@@ -63,18 +110,7 @@ const GLib = {
     if (flag === 2) return path.endsWith('/.local/bin/asr-voice');
     return Object.hasOwn(files, path);
   },
-  spawn_async(_, argv) { calls.cancel = argv; },
   mkdir_with_parents() { return 0; },
-  file_set_contents(path, contents) { files[path] = contents; return true; },
-  file_get_contents(path) {
-    if (path.endsWith("/session.json")) return [true, new TextEncoder().encode(files[path])];
-    if (path && path.endsWith("/level")) {
-      if (!LEVEL) return [false, new Uint8Array()];
-      return [true, new TextEncoder().encode(LEVEL)];
-    }
-    if (STATE === null) return [false, new Uint8Array()];
-    return [true, new TextEncoder().encode(STATE)];
-  },
   get_monotonic_time() { return NOW_US; },
 };
 const Clutter = {ActorAlign: {CENTER: 2}, AnimationMode: {EASE_OUT_QUAD: 1, EASE_IN_QUAD: 2}};
@@ -179,9 +215,9 @@ const Extension = class {
   }
 };
 
-const themeSrc = readFileSync(new URL('../extension/asr-osd@local/theme.js', import.meta.url), 'utf8').replaceAll('export ', '');
-const waveSrc = readFileSync(new URL('../extension/asr-osd@local/wave.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '').replaceAll('export ', '');
-const extSrc = readFileSync(new URL('../extension/asr-osd@local/extension.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '').replace('export default class', 'class');
+const themeSrc = readFileSync(new URL('../extension/asr-osd@myflycat.github.com/theme.js', import.meta.url), 'utf8').replaceAll('export ', '');
+const waveSrc = readFileSync(new URL('../extension/asr-osd@myflycat.github.com/wave.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '').replaceAll('export ', '');
+const extSrc = readFileSync(new URL('../extension/asr-osd@myflycat.github.com/extension.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '').replace('export default class', 'class');
 const AsrOsd = eval(themeSrc + '\n' + waveSrc + '\n' + extSrc + '\nAsrOsd');
 
 // ---- 驱动 ----
@@ -306,8 +342,18 @@ NOW_US += 26 * 1000 * 1000;
 tick();
 assert.equal(ext._box.visible, false);
 
+// osd-offset 限幅与 schema [32, 260] 对齐
+SETTINGS['osd-offset'] = 10; fireSettings();
+assert.equal(ext._cfg.osdOffset, 32);
+SETTINGS['osd-offset'] = 400; fireSettings();
+assert.equal(ext._cfg.osdOffset, 260);
+SETTINGS['osd-offset'] = 110; fireSettings();
+
 // 停用彻底清理
+const cancellableBeforeDisable = ext._cancellable;
 ext.disable();
+assert.equal(cancellableBeforeDisable.is_cancelled(), true);
+assert.equal(ext._cancellable, null);
 assert.equal(files[ENABLED], "0");
 assert.equal(calls.removed, 1);
 assert.equal(monitors[0].cancelled, true);
