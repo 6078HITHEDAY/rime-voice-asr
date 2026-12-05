@@ -1,10 +1,10 @@
 #!/bin/bash
 # 安装 DeepSeek ASR 语音输入到 Rime（ibus-rime）
-# 幂等：重复跑不会重复插配置行
+# 幂等：重复跑不会重复插配置行，会自动探测当前启用的 Rime 方案
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
-RIME="$HOME/.config/ibus/rime"
+RIME="${IBUS_RIME_DIR:-$HOME/.config/ibus/rime}"
 BIN="$HOME/.local/bin/asr-voice"
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -15,37 +15,79 @@ install -Dm755 "$SRC/asr-voice" "$BIN"
 echo "   $BIN"
 
 echo "== 2/6 安装 lua 处理器 =="
-[ -d "$RIME/lua" ] || { echo "找不到 $RIME/lua，Rime 目录不对？"; exit 1; }
+[ -d "$RIME" ] || { echo "找不到 Rime 配置目录: $RIME（请先部署一次 ibus-rime，或设置 IBUS_RIME_DIR）"; exit 1; }
+mkdir -p "$RIME/lua"
 install -Dm644 "$SRC/asr_voice.lua" "$RIME/lua/asr_voice.lua"
 echo "   $RIME/lua/asr_voice.lua"
 
-echo "== 3/6 给方案打补丁（只处理已存在的 custom.yaml）=="
-patched=0
-for name in double_pinyin_flypy rime_mint rime_mint_flypy terra_pinyin wubi98_mint; do
-  cf="$RIME/$name.custom.yaml"
-  [ -f "$cf" ] || continue
-  [ -f "$cf.bak-asr" ] || cp -a "$cf" "$cf.bak-asr"
-  python3 - "$cf" <<'PY'
+echo "== 3/6 自动探测并给 Rime 方案打补丁 =="
+python3 - "$RIME" <<'PY'
+import re
+import shutil
 import sys
-p = sys.argv[1]
-s = open(p, encoding="utf-8").read()
-if "asr_voice" in s:
-    print("   已有 asr_voice 补丁，跳过: " + p)
-    raise SystemExit(0)
-out = []
-for line in s.splitlines(True):
-    out.append(line)
-    if line.strip() == "patch:":
-        out.append('  # 语音输入（DeepSeek ASR，按住 F9 说话，松开上屏）\n')
-        out.append('  "engine/processors/@before 0": lua_processor@*asr_voice\n\n')
-open(p, "w", encoding="utf-8").write("".join(out))
-print("   已打补丁: " + p)
-PY
-  patched=$((patched + 1))
-done
-[ "$patched" -gt 0 ] || { echo "   ⚠ 没找到任何 <schema>.custom.yaml"; }
+from pathlib import Path
 
-echo "== 4/6 安装 GNOME 扩展（浮层 + F9 总开关）=="
+rime = Path(sys.argv[1])
+schemas = []
+seen = set()
+
+def add_schema(name):
+    name = (name or "").strip().strip('"').strip("'")
+    if not name or name in seen or name in ("default", "ibus_rime", "squirrel", "weasel"):
+        return
+    seen.add(name)
+    schemas.append(name)
+
+user_yaml = rime / "user.yaml"
+if user_yaml.is_file():
+    m = re.search(r"(?m)^\s*previously_selected_schema:\s*([^\s#]+)", user_yaml.read_text(encoding="utf-8", errors="ignore"))
+    if m:
+        add_schema(m.group(1))
+
+default_custom = rime / "default.custom.yaml"
+if default_custom.is_file():
+    for m in re.finditer(r"(?m)^\s*-\s*schema:\s*([^\s#]+)", default_custom.read_text(encoding="utf-8", errors="ignore")):
+        add_schema(m.group(1))
+
+for cf in sorted(rime.glob("*.custom.yaml")):
+    add_schema(cf.name[:-12])
+
+if not schemas:
+    print("   ⚠ 未探测到任何已启用方案，请确认 Rime 配置目录或手动在 <schema>.custom.yaml 添加 lua_processor@*asr_voice")
+    raise SystemExit(0)
+
+patch_block = '  # 语音输入（DeepSeek ASR）\n  "engine/processors/@before 0": lua_processor@*asr_voice\n'
+
+for name in schemas:
+    cf = rime / f"{name}.custom.yaml"
+    if not cf.exists():
+        cf.write_text("patch:\n" + patch_block, encoding="utf-8")
+        print(f"   已创建并打补丁: {cf}")
+        continue
+    bak = rime / f"{name}.custom.yaml.bak-asr"
+    if not bak.exists():
+        shutil.copy2(cf, bak)
+    text = cf.read_text(encoding="utf-8")
+    if "asr_voice" in text:
+        print(f"   已有 asr_voice 补丁，跳过: {cf}")
+        continue
+    lines = text.splitlines(True)
+    out = []
+    inserted = False
+    for line in lines:
+        out.append(line)
+        if not inserted and line.strip() == "patch:":
+            out.append(patch_block + "\n")
+            inserted = True
+    if not inserted:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out.append("\npatch:\n" + patch_block)
+    cf.write_text("".join(out), encoding="utf-8")
+    print(f"   已打补丁: {cf}")
+PY
+
+echo "== 4/6 安装 GNOME 扩展（浮层 + 快捷键总开关）=="
 EXT_SRC="$SRC/extension/asr-osd@local"
 EXT_DST="$HOME/.local/share/gnome-shell/extensions/asr-osd@local"
 if [ -d "$EXT_SRC" ]; then
@@ -54,7 +96,7 @@ if [ -d "$EXT_SRC" ]; then
   cp -a "$EXT_SRC" "$EXT_DST"
   # gjs.guide 规范：schema 编译在扩展自己的 schemas/ 里，getSettings() 优先用它
   glib-compile-schemas "$EXT_DST/schemas" && echo "   schema 已编译: $EXT_DST/schemas"
-  # 旧 osd.conf 参数迁移到 GSettings（用 dconf，避免 CLI gsettings 找不到扩展私有 schema）
+  # 旧 osd.conf 参数迁移到 GSettings
   CFG="$HOME/.config/deepseek-asr/osd.conf"
   if [ -f "$CFG" ]; then
     while IFS='=' read -r k v; do
@@ -74,7 +116,10 @@ import subprocess
 uuid = "asr-osd@local"
 get = subprocess.run(["gsettings", "get", "org.gnome.shell", "enabled-extensions"],
                      capture_output=True, text=True)
-lst = ast.literal_eval(get.stdout.strip())
+try:
+    lst = ast.literal_eval(get.stdout.strip())
+except Exception:
+    lst = []
 if uuid in lst:
     print("   已在 enabled-extensions 中")
 else:
@@ -85,11 +130,16 @@ else:
     print("   已加入 enabled-extensions: " + uuid)
 PY
   echo "   扩展装到 $EXT_DST"
-  # lua 侧以 enabled 文件为总开关：先写 1，扩展加载/停用后会接管它
   mkdir -p /dev/shm/asr-voice
+  chmod 700 /dev/shm/asr-voice
   printf '1' > /dev/shm/asr-voice/enabled
-  echo "   已写 /dev/shm/asr-voice/enabled=1（重登后由扩展的开关接管）"
-  echo "   ⚠ Wayland 下新建扩展必须注销重登才会被 shell 加载（gnome-extensions enable 会报不存在）"
+  if [ -f "$HOME/.config/deepseek-asr/hotkey" ]; then
+    tr -d '[:space:]' < "$HOME/.config/deepseek-asr/hotkey" > /dev/shm/asr-voice/hotkey
+  else
+    printf 'F9' > /dev/shm/asr-voice/hotkey
+  fi
+  echo "   已同步运行时开关与快捷键（重登后由扩展接管）"
+  echo "   ⚠ Wayland 下新建扩展必须注销重登才会被 shell 加载"
 else
   echo "   ⚠ 没找到 $EXT_SRC，跳过弹层"
 fi
@@ -109,8 +159,10 @@ echo "   当前引擎: $(ibus engine 2>/dev/null || echo '?')"
 
 cat <<'TIP'
 
-装好了。用法：在任意输入框里按住 F9 说话，松开后 1~2 秒文字上屏。
+装好了。用法：在任意输入框里按住快捷键（默认 F9）说话，松开后文字自动纠错上屏。
+首选项配置：gnome-extensions prefs asr-osd@local（或在扩展管理器打开 ASR Voice 首选项）
 失败排查：
+  asr-voice check                                  # 诊断依赖、密钥与 Rime 接入
   cat /dev/shm/asr_voice.log                       # lua 侧：按键/提交/失败原因
   tail -20 ~/.local/state/deepseek-asr/asr-voice.log   # helper 侧：底噪/时长/HTTP
 回滚：bash uninstall.sh

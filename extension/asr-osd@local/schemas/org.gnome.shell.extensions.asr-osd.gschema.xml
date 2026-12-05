@@ -3,8 +3,35 @@
   <schema id="org.gnome.shell.extensions.asr-osd" path="/org/gnome/shell/extensions/asr-osd/">
     <key name="voice-enabled" type="b">
       <default>true</default>
-      <summary>启用 F9 语音输入</summary>
-      <description>关闭后按 F9 不再录音，按键直接透传给当前应用。</description>
+      <summary>启用语音输入</summary>
+      <description>关闭后按触发快捷键不再录音，按键直接透传给当前应用。</description>
+    </key>
+    <key name="hotkey" type="s">
+      <default>'F9'</default>
+      <summary>触发快捷键</summary>
+      <description>按住说话的快捷键名称（如 F8、F9、F10、F11、F12、Pause、Scroll_Lock）。</description>
+    </key>
+    <key name="osd-theme" type="s">
+      <default>'gold-dark'</default>
+      <summary>浮层外观主题</summary>
+      <description>可选 gold-dark（暗金胶囊）、obsidian（极简深黑）、system（跟随系统明暗）。</description>
+    </key>
+    <key name="osd-position" type="s">
+      <default>'bottom'</default>
+      <summary>浮层显示位置</summary>
+      <description>可选 bottom（屏幕下方）或 top（屏幕上方）。</description>
+    </key>
+    <key name="osd-offset" type="i">
+      <default>96</default>
+      <range min="32" max="260"/>
+      <summary>浮层距边缘距离（px）</summary>
+      <description>浮层距离屏幕底边或顶边的像素偏移。</description>
+    </key>
+    <key name="wave-bars" type="i">
+      <default>8</default>
+      <range min="6" max="12"/>
+      <summary>波形柱数量</summary>
+      <description>胶囊浮层和试麦预览显示的声波柱数量。</description>
     </key>
     <key name="height" type="i">
       <default>34</default>

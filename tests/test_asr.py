@@ -22,12 +22,27 @@ class AsrTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.api = runpy.run_path(str(SOURCE))["main"].__globals__
-        self.api.update(RUNDIR=self.temp.name, SESSION=self.root / "session.json",
-                        OUTF=str(self.root / "last.out"), STATEF=str(self.root / "state"),
-                        LEVELF=str(self.root / "level"), CONFIG=self.root, log=lambda _: None)
+        self.api.update(
+            RUNDIR=self.temp.name,
+            SESSION=self.root / "session.json",
+            OUTF=str(self.root / "last.out"),
+            STATEF=str(self.root / "state"),
+            LEVELF=str(self.root / "level"),
+            CONFIG=self.root,
+            LOGDIR=str(self.root / "state_dir"),
+            LOGF=str(self.root / "state_dir/asr-voice.log"),
+            DATADIR=self.root / "data",
+            DICTS_DIR=self.root / "data/dicts",
+            LEXICON_DB=self.root / "data/lexicon.db",
+            log=lambda _: None,
+        )
 
     def test_text_modes_and_vocabulary(self):
-        entries = [{"term": "C++", "aliases": ["西加加"]}, {"term": "PipeWire", "aliases": ["派", "派普"]}]
+        entries = [
+            {"term": "C++", "aliases": ["西加加"]},
+            {"term": "PipeWire", "aliases": ["派", "派普"]},
+            {"term": "Wanxiang", "aliases": []},
+        ]
         (self.root / "vocabulary.json").write_text(json.dumps(entries))
         text = "派普，西加加！3.14 example.org，yes,no。"
         for mode, expected in [
@@ -39,6 +54,7 @@ class AsrTests(unittest.TestCase):
             self.assertEqual(self.api["clean_text"](text, self.api["load_preferences"]()), expected)
         self.assertEqual(self.api["clean_text"]("？！", ("none", {})), "")
         self.assertEqual(self.api["clean_text"]("scatter cat", ("full", {"cat": "CAT"})), "scatter CAT")
+        self.assertEqual(self.api["load_vocabulary_terms"](), ["C++", "PipeWire", "Wanxiang"])
         entries[0]["aliases"].append("派")
         (self.root / "vocabulary.json").write_text(json.dumps(entries))
         self.assertEqual(self.api["load_preferences"](), ("none", {}))
@@ -57,7 +73,9 @@ def recognize(*args):
     return 'ok', '结果'
 api.update(__file__=__file__, RUNDIR=str(root), SESSION=root/'session.json',
            OUTF=str(root/'last.out'), STATEF=str(root/'state'), LEVELF=str(root/'level'),
-           CONFIG=root, WAIT_SECONDS=1, transcribe=recognize, log=lambda _: None)
+           CONFIG=root, LOGDIR=str(root/'state_dir'), DATADIR=root/'data',
+           DICTS_DIR=root/'data/dicts', LEXICON_DB=root/'data/lexicon.db',
+           WAIT_SECONDS=1, transcribe=recognize, log=lambda _: None)
 sys.exit(api['main'](sys.argv))
 """)
         microphone = self.root / "pw-cat"
@@ -188,7 +206,9 @@ api = runpy.run_path({str(SOURCE)!r})['main'].__globals__
 root = Path(__file__).parent
 api.update(__file__=__file__, RUNDIR=str(root), SESSION=root/'session.json',
            OUTF=str(root/'last.out'), STATEF=str(root/'state'), LEVELF=str(root/'level'),
-           CONFIG=root, WAIT_SECONDS=2, transcribe=lambda *a: ('ok', '高底噪测试'), log=lambda _: None)
+           CONFIG=root, LOGDIR=str(root/'state_dir'), DATADIR=root/'data',
+           DICTS_DIR=root/'data/dicts', LEXICON_DB=root/'data/lexicon.db',
+           WAIT_SECONDS=2, transcribe=lambda *a: ('ok', '高底噪测试'), log=lambda _: None)
 sys.exit(api['main'](sys.argv))
 """)
         microphone = self.root / "pw-cat"
@@ -229,20 +249,221 @@ time.sleep(8)
 
         with patch("shutil.which", return_value="/usr/bin/secret-tool"), \
              patch("subprocess.run", side_effect=fake_run):
-            self.assertEqual(self.api["read_config"](), "sk-keyring-123")
+            self.assertEqual(self.api["read_config_with_source"](), ("sk-keyring-123", "keyring"))
         self.assertEqual(seen[0], ["secret-tool", "lookup", "service", "deepseek-asr", "account", "api-key"])
 
         not_found = subprocess.CompletedProcess([], 1, stdout="", stderr="")
         with patch("shutil.which", return_value="/usr/bin/secret-tool"), \
              patch("subprocess.run", return_value=not_found):
-            self.assertEqual(self.api["read_config"](), "sk-file-456")
+            self.assertEqual(self.api["read_config_with_source"](), ("sk-file-456", "config"))
 
         cfg.unlink()
         with patch("shutil.which", return_value="/usr/bin/secret-tool"), \
              patch("subprocess.run", side_effect=subprocess.TimeoutExpired("secret-tool", 2)), \
-             patch("os.path.expanduser", return_value=str(self.root / "missing.env")), \
              patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-env-789"}):
-            self.assertEqual(self.api["read_config"](), "sk-env-789")
+            self.assertEqual(self.api["read_config_with_source"](), ("sk-env-789", "env"))
+
+    def test_polish_text_flash_and_fallbacks(self):
+        captured = []
+
+        def fake_urlopen(req, timeout):
+            captured.append((req.full_url, json.loads(req.data.decode("utf-8")), timeout))
+            return io.BytesIO(json.dumps({
+                "choices": [{"message": {"content": "请把分支合并一下。"}}]
+            }).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            out, used, _, err = self.api["polish_text"](
+                "嗯那个你把合分支合并一下",
+                "light",
+                "偏向技术文档",
+                ["PipeWire", "万象拼音"],
+                time.monotonic() + 10,
+                key="sk-test",
+            )
+        self.assertTrue(used)
+        self.assertEqual(err, "")
+        self.assertEqual(out, "请把分支合并一下。")
+        url, body, _ = captured[0]
+        self.assertEqual(url, "https://api.deepseek.com/chat/completions")
+        self.assertEqual(body["model"], "deepseek-flash")
+        self.assertEqual(body["thinking"], {"type": "disabled"})
+        self.assertFalse(body["stream"])
+        self.assertIn("PipeWire", body["messages"][0]["content"])
+        self.assertIn("偏向技术文档", body["messages"][0]["content"])
+        self.assertIn("<transcript>", body["messages"][1]["content"])
+
+        # off 模式与过短文本跳过 HTTP
+        with patch("urllib.request.urlopen", side_effect=AssertionError("should not call")):
+            self.assertEqual(self.api["polish_text"]("嗯把分支合并", "off", "", [], time.monotonic() + 5, key="sk")[:2],
+                             ("嗯把分支合并", False))
+            self.assertEqual(self.api["polish_text"]("好", "light", "", [], time.monotonic() + 5, key="sk")[:2],
+                             ("好", False))
+
+        # 异常膨胀保护：AI 返回过长废话时无感降级回原文
+        def bloated_urlopen(req, timeout):
+            return io.BytesIO(json.dumps({
+                "choices": [{"message": {"content": "废话" * 60}}]
+            }).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=bloated_urlopen):
+            out2, used2, _, err2 = self.api["polish_text"](
+                "把分支合并", "light", "", [], time.monotonic() + 5, key="sk"
+            )
+        self.assertFalse(used2)
+        self.assertEqual(out2, "把分支合并")
+        self.assertEqual(err2, "输出长度异常")
+
+        # 网络异常无感降级
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            out3, used3, _, _ = self.api["polish_text"](
+                "把分支合并", "polish", "", [], time.monotonic() + 5, key="sk"
+            )
+        self.assertFalse(used3)
+        self.assertEqual(out3, "把分支合并")
+
+    def test_transcribe_with_ai_polish_history_and_stats(self):
+        (self.root / "ai_polish").write_text("light")
+        (self.root / "punctuation").write_text("comma")
+        self.api["read_config"] = lambda: "sk-test"
+        sid = "e" * 32
+        self.api["save"]({"id": sid, "phase": "transcribing"}, activate=True)
+        self.api["_ACTIVE_SID"] = sid
+
+        seen_states = []
+        orig_write_state = self.api["write_state"]
+
+        def spy_state(kind, *fields):
+            seen_states.append(kind)
+            return orig_write_state(kind, *fields)
+
+        self.api["write_state"] = spy_state
+
+        def fake_urlopen(req, timeout):
+            if req.full_url.endswith("/tools/asr"):
+                return io.BytesIO(json.dumps({"text": "嗯，那个，测试一下语音！", "duration_ms": 2400}).encode("utf-8"))
+            return io.BytesIO(json.dumps({
+                "choices": [{"message": {"content": "测试一下语音！"}}]
+            }).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            status, text = self.api["transcribe"](b"RIFF" + bytes(40), "wav", self.api["load_preferences"](), time.monotonic() + 10)
+        self.api["_ACTIVE_SID"] = None
+
+        self.assertEqual(status, "ok")
+        self.assertEqual(text, "测试一下语音")  # 经 clean_text("comma") 去除感叹号
+        self.assertIn("polishing", seen_states)
+
+        hist = self.api["read_history"]()
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["text"], "测试一下语音")
+        self.assertTrue(hist[0]["polished"])
+        self.assertEqual(hist[0]["raw_text"], "嗯，那个，测试一下语音")
+
+        stats = self.api["read_stats"]()
+        self.assertEqual(stats["today_count"], 1)
+        self.assertEqual(stats["total_ms"], 2400)
+        self.assertEqual(stats["total_ai_count"], 1)
+
+        # 清空历史
+        self.api["clear_history"]()
+        self.assertEqual(self.api["read_history"](), [])
+
+    def test_wanxiang_lexicon_build_and_phonetic_recall(self):
+        ddir = self.root / "data/dicts"
+        ddir.mkdir(parents=True)
+        (ddir / "zi.dict.yaml").write_text(
+            "---\nname: zi\n...\n"
+            "万\twàn;aa\t1000\n"
+            "象\txiàng;bb\t1000\n"
+            "向\txiàng;cc\t900\n"
+            "吕\tlǚ\t500\n"
+            "路\tlù\t500\n"
+            "明\tmíng\t800\n"
+        )
+        (ddir / "mingren.dict.yaml").write_text(
+            "---\nname: mingren\n...\n"
+            "万象\twàn xiàng\t5000\n"
+            "吕明\tlǚ míng\t2000\n"
+        )
+        plain_txt = self.root / "custom_terms.txt"
+        plain_txt.write_text("路明\n")
+
+        status = self.api["dict_import"](plain_txt)
+        self.assertTrue(status["installed"])
+        self.assertGreaterEqual(status["char_count"], 5)
+        self.assertGreaterEqual(status["enabled_terms"], 3)
+
+        recalled = self.api["recall_lexicon_terms"]("我喜欢万向和吕鸣", max_terms=10)
+        self.assertIn("万象", recalled)
+
+        # 关闭 mingren 后不再召回万象
+        st2 = self.api["dict_toggle"]("mingren", False)
+        mingren_src = next(s for s in st2["sources"] if s["name"] == "mingren")
+        self.assertFalse(mingren_src["enabled"])
+        self.assertNotIn("万象", self.api["recall_lexicon_terms"]("我喜欢万向", max_terms=10))
+
+        st3 = self.api["dict_clear"]()
+        self.assertFalse(st3["installed"])
+
+    def test_dict_sync_uses_nightly_urls_and_mirror(self):
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("dicts/zi.dict.yaml", "万\twàn\t1000\n象\txiàng\t1000\n")
+            zf.writestr("dicts/mingren.dict.yaml", "万象\twàn xiàng\t5000\n")
+        seen_urls = []
+
+        def fake_urlopen(req, timeout):
+            seen_urls.append(req.full_url)
+            return io.BytesIO(buf.getvalue())
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            st = self.api["dict_sync"](mirror="https://ghproxy.net/")
+        self.assertEqual(
+            seen_urls[0],
+            "https://ghproxy.net/https://github.com/amzxyz/rime-wanxiang/releases/download/dict-nightly/base-dicts.zip",
+        )
+        self.assertTrue(st["installed"])
+        self.assertGreaterEqual(st["enabled_terms"], 1)
+
+    def test_silence_seconds_state_and_check_cli(self):
+        self.assertEqual(self.api["read_silence_seconds"](), 3.0)
+        (self.root / "silence_seconds").write_text("12.5")
+        self.assertEqual(self.api["read_silence_seconds"](), 8.0)
+        (self.root / "silence_seconds").write_text("1.5")
+        self.assertEqual(self.api["read_silence_seconds"](), 1.5)
+
+        sid = "f" * 32
+        self.api["save"]({"id": sid, "phase": "transcribing"}, activate=True)
+        self.api["finish"]({"id": sid}, "ok", "你好世界测试", meta={"polished": True})
+        state_parts = (self.root / "state").read_text().strip().split("\t")
+        self.assertEqual(state_parts[0], "done")
+        self.assertEqual(state_parts[1], "6")
+        self.assertEqual(state_parts[3], "1")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = self.api["cmd_check"](False)
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertIn("pw_cat", report)
+        self.assertIn("lexicon", report)
+        self.assertIn("key_source", report)
+
+        pbuf = io.StringIO()
+        fake_stdin = io.StringIO(json.dumps({
+            "text": "嗯把分支合并",
+            "mode": "full",
+            "aliases": {},
+            "ai_mode": "off",
+            "style_hint": "",
+        }))
+        with patch("sys.stdin", fake_stdin), contextlib.redirect_stdout(pbuf):
+            self.assertEqual(self.api["cmd_preview_polish"](), 0)
+        pout = json.loads(pbuf.getvalue())
+        self.assertEqual(pout["raw_cleaned"], "嗯把分支合并")
+        self.assertFalse(pout["used_ai"])
 
 
 if __name__ == "__main__":

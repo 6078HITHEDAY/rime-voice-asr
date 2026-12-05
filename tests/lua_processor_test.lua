@@ -1,8 +1,9 @@
--- 测试 asr_voice.lua：按键去重、跨上下文松手、带修饰键松手、XWayland 连发限流、残留录音兜底
+-- 测试 asr_voice.lua：按键去重、跨上下文松手、带修饰键松手、XWayland 连发限流、残留录音兜底、自定义快捷键
 local cmds = {}
 local mock_files = {
   ["/dev/shm/asr-voice/enabled"] = "1\n",
   ["/dev/shm/asr-voice/state"] = "idle\n",
+  ["/dev/shm/asr-voice/hotkey"] = "F9\n",
 }
 local mock_responses = {}
 local mock_time = 1000
@@ -86,7 +87,6 @@ for i = 1, 10 do
   assert(M.func(make_key("F9"), envA) == 1)
   M.func(make_key("Release+F9"), envA)
 end
--- 前 3 次执行 start+stop（6 条命令），后面 7 次被限流拦截，不再拉起子进程
 assert(#cmds == 6, "expected 6 commands before throttling, got " .. tostring(#cmds))
 
 -- 2 秒后恢复正常
@@ -116,6 +116,19 @@ M.fini(envB)
 assert(#cmds == 1) -- envB 不应取消 envA 的会话
 M.fini(envA)
 assert(#cmds == 2 and cmds[2]:find("cancel " .. sid3, 1, true))
+
+-- 6. 切换自定义快捷键为 F10 后，F9 透传、F10 触发录音与上屏
+cmds = {}
+mock_files["/dev/shm/asr-voice/hotkey"] = "F10\n"
+mock_time = mock_time + 2
+local sid4 = string.rep("d", 32)
+mock_responses = { sid4 .. "\n", "ok\n自定义热键\n" }
+assert(M.func(make_key("F9"), envA) == 2)
+assert(#cmds == 0)
+assert(M.func(make_key("F10"), envA) == 1)
+assert(M.func(make_key("Release+F10"), envA) == 1)
+assert(#cmds == 2)
+assert(envA.commits[2] == "自定义热键")
 
 io.open, io.popen, os.time = real_open, real_popen, real_time
 print("lua_processor_test: ALL OK")

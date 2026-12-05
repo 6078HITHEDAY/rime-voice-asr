@@ -1,5 +1,5 @@
--- asr_voice.lua —— Rime 处理器：按住 F9 说话，松开用 DeepSeek ASR 转文字上屏
--- 依赖: ~/.local/bin/asr-voice（helper），见 ~/project/rime-voice-asr/
+-- asr_voice.lua —— Rime 处理器：按住快捷键（默认 F9）说话，松开用 DeepSeek ASR 转文字上屏
+-- 依赖: ~/.local/bin/asr-voice（helper），见项目 README
 -- 装法: 把本文件放到 ~/.config/ibus/rime/lua/，并在 <schema>.custom.yaml 里
 --       patch "engine/processors/@before 0": lua_processor@*asr_voice
 
@@ -7,36 +7,74 @@ local kAccepted = 1
 local kNoop = 2
 
 local HOME = os.getenv("HOME") or ""
+local XDG_CFG = os.getenv("XDG_CONFIG_HOME")
+local CFG_BASE = (XDG_CFG and XDG_CFG ~= "") and XDG_CFG or (HOME .. "/.config")
 local BIN = HOME .. "/.local/bin/asr-voice"
 local HELPER = "'" .. BIN:gsub("'", "'\\''") .. "'"
 local ENABLED = "/dev/shm/asr-voice/enabled"
 local STATEF = "/dev/shm/asr-voice/state"
+local HOTKEY_RUN = "/dev/shm/asr-voice/hotkey"
+local HOTKEY_CFG = CFG_BASE .. "/deepseek-asr/hotkey"
 local LOGF = "/dev/shm/asr_voice.log"
 local LOG_MAX = 512 * 1024      -- 日志超过 512KB 就清空重来（/dev/shm 是内存）
 local START_TIMEOUT = 3
-local STOP_TIMEOUT = 16
+local STOP_TIMEOUT = 20
 
+local VALID_HOTKEYS = {
+  F8 = true,
+  F9 = true,
+  F10 = true,
+  F11 = true,
+  F12 = true,
+  Pause = true,
+  Scroll_Lock = true,
+}
 
 local M = {}
 
--- 模块级状态：跨 Rime 上下文共享，避免按住 F9 期间切窗口/切上下文后松手漏掉 stop
+-- 模块级状态：跨 Rime 上下文共享，避免按住快捷键期间切窗口/切上下文后松手漏掉 stop
 local active = {
   down = false,
   sid = nil,
   owner = nil,
+  key = nil,
   repeat_sec = 0,
   short_streak = 0,
 }
 
--- 总开关由 GNOME 扩展 asr-osd 维护：扩展启用且设置里打开才写 "1"
-local function voice_enabled()
-  local f = io.open(ENABLED, "r")
+local cached_hotkey = "F9"
+local hotkey_checked_at = -1
+
+local function read_trimmed(path)
+  local f = io.open(path, "r")
   if not f then
-    return false
+    return nil
   end
   local v = (f:read("*a") or ""):gsub("%s+", "")
   f:close()
-  return v == "1"
+  return v
+end
+
+local function get_hotkey()
+  local now = os.time()
+  if now ~= hotkey_checked_at then
+    hotkey_checked_at = now
+    local k = read_trimmed(HOTKEY_RUN)
+    if not k or k == "" then
+      k = read_trimmed(HOTKEY_CFG)
+    end
+    if k and VALID_HOTKEYS[k] then
+      cached_hotkey = k
+    else
+      cached_hotkey = "F9"
+    end
+  end
+  return cached_hotkey
+end
+
+-- 总开关由 GNOME 扩展 asr-osd 维护：扩展启用且设置里打开才写 "1"
+local function voice_enabled()
+  return read_trimmed(ENABLED) == "1"
 end
 
 local function is_recording_state()
@@ -75,12 +113,17 @@ local function command(args, timeout_sec)
   return data:gsub("\n$", "")
 end
 
-local function is_f9_press(repr)
-  return repr == "F9" or repr == "Lock+F9"
+local function escape_pat(s)
+  return s:gsub("([^%w])", "%%%1")
 end
 
-local function is_f9_release(repr)
-  return repr == "Release+F9" or repr:match("^Release%+.+%+F9$") ~= nil
+local function is_trigger_press(repr, keyname)
+  return repr == keyname or repr == ("Lock+" .. keyname)
+end
+
+local function is_trigger_release(repr, keyname)
+  local esc = escape_pat(keyname)
+  return repr == ("Release+" .. keyname) or repr:match("^Release%+.+%+" .. esc .. "$") ~= nil
 end
 
 local function stop_and_commit(sid, env)
@@ -108,10 +151,12 @@ end
 
 function M.func(key, env)
   local repr = key:repr() or ""
-  if is_f9_press(repr) then
+  local trigger = get_hotkey()
+
+  if is_trigger_press(repr, trigger) then
     if active.down then return kAccepted end
     if not voice_enabled() then return kNoop end
-    -- XWayland 等场景长按可能连发 Release+F9 / F9 对，短时间连续多次"录音太短"时限流，防止拉起进程风暴卡死输入法
+    -- XWayland 等场景长按可能连发 Release / Press 对，短时间连续多次"录音太短"时限流，防止拉起进程风暴卡死输入法
     local now = os.time()
     if active.short_streak >= 3 and now - active.repeat_sec <= 1 then
       active.repeat_sec = now
@@ -119,14 +164,16 @@ function M.func(key, env)
     end
     active.down = true
     active.owner = env
+    active.key = trigger
     active.sid = command("start --session", START_TIMEOUT):match("^([0-9a-f]+)$")
     return kAccepted
   end
 
-  if is_f9_release(repr) then
+  local release_key = active.key or trigger
+  if is_trigger_release(repr, release_key) then
     if active.down then
       local sid = active.sid
-      active.down, active.sid, active.owner = false, nil, nil
+      active.down, active.sid, active.owner, active.key = false, nil, nil, nil
       if sid or is_recording_state() then
         if voice_enabled() then
           stop_and_commit(sid, env)
@@ -136,7 +183,7 @@ function M.func(key, env)
       end
       return kAccepted
     elseif is_recording_state() and voice_enabled() then
-      -- 兜底：若此前遗漏了按下状态或外部残留录音，松开 F9 仍能结束录音并关闭浮窗
+      -- 兜底：若此前遗漏了按下状态或外部残留录音，松开快捷键仍能结束录音并关闭浮窗
       stop_and_commit(nil, env)
       return kAccepted
     end
@@ -147,7 +194,7 @@ end
 function M.fini(env)
   if active.owner == env and active.sid then
     local sid = active.sid
-    active.down, active.sid, active.owner = false, nil, nil
+    active.down, active.sid, active.owner, active.key = false, nil, nil, nil
     command("cancel " .. sid, START_TIMEOUT)
   end
 end

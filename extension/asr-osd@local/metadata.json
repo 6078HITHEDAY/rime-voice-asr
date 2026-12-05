@@ -1,7 +1,7 @@
 {
   "uuid": "asr-osd@local",
   "name": "ASR Voice",
-  "description": "DeepSeek 语音输入：F9 按住说话，屏幕中下方显示状态与波形。停用后 F9 不再录音，按键直接透传给应用。",
+  "description": "DeepSeek 语音输入与 Flash AI 自动纠错：可自定义快捷键按住说话，支持万象专名词库召回与自适应胶囊状态浮层。",
   "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
   "settings-schema": "org.gnome.shell.extensions.asr-osd"
 }

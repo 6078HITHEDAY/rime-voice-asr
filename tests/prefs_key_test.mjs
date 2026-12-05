@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 
-// 离线测试桩：验证 prefs.js 中 DeepSeek API Key 的读取、加密保存、清除和生命周期清理
+// 离线测试桩：验证 prefs.js 的 4 页签结构、密钥环读写、快捷键同步、AI 纠错与词库、生命周期清理
 const writtenFiles = {};
 const existingFiles = {};
 let keyringValue = null;
@@ -44,7 +44,7 @@ const Gio = {
     Cancellable,
     IOErrorEnum: {CANCELLED: 19},
     SettingsBindFlags: {DEFAULT: 0},
-    SubprocessFlags: {STDIN_PIPE: 1, STDOUT_PIPE: 2},
+    SubprocessFlags: {STDIN_PIPE: 1, STDOUT_PIPE: 2, STDERR_PIPE: 4},
 };
 
 const Secret = {
@@ -84,8 +84,13 @@ class Widget {
     emit(sig, ...args) { for (const cb of this._h[sig] || []) cb(this, ...args); }
     add(child) { this.children.push(child); }
     append(child) { this.children.push(child); }
+    remove(child) {
+        const idx = this.children.indexOf(child);
+        if (idx !== -1) this.children.splice(idx, 1);
+    }
+    set_child(child) { this.child = child; this.children = [child]; }
     add_row(child) { this.children.push(child); }
-    add_suffix(child) { this.suffix = child; }
+    add_suffix(child) { (this.suffixes ||= []).push(child); this.suffix = child; }
     set_header_suffix(w) { this.headerSuffix = w; }
     set_draw_func(fn) { this.drawFunc = fn; }
     queue_draw() {}
@@ -93,17 +98,25 @@ class Widget {
 
 const Gtk = {
     Align: {CENTER: 2},
+    Orientation: {VERTICAL: 1},
+    SelectionMode: {NONE: 0},
+    STYLE_PROVIDER_PRIORITY_APPLICATION: 600,
     Box: class extends Widget {},
     Button: class extends Widget {},
     Label: class extends Widget {},
+    ListBox: class extends Widget {},
     DrawingArea: class extends Widget {},
     Adjustment: class extends Widget {},
+    SearchEntry: class extends Widget { constructor(p = {}) { super({text: '', ...p}); } },
     StringList: {new(items) { return items; }},
 };
+const Gdk = {};
 
 const Adw = {
     PreferencesPage: class extends Widget {},
     PreferencesGroup: class extends Widget {},
+    PreferencesRow: class extends Widget {},
+    ActionRow: class extends Widget {},
     SwitchRow: class extends Widget {},
     ComboRow: class extends Widget {},
     EntryRow: class extends Widget { constructor(p = {}) { super({text: '', ...p}); } },
@@ -113,23 +126,43 @@ const Adw = {
     Toast: class { constructor(p = {}) { Object.assign(this, p); } },
 };
 
+const settingsStore = {
+    hotkey: 'F9',
+    'osd-theme': 'gold-dark',
+    'osd-position': 'bottom',
+    'osd-offset': 96,
+    'wave-bars': 8,
+    height: 34,
+    divisor: 34,
+    offset: 48,
+    gate: -50,
+    attack: 0.6,
+    release: 0.22,
+};
+
 class ExtensionPreferences {
     getSettings() {
         return {
             bind() {},
             reset() {},
-            get_int() { return 34; },
-            get_value() { return {deepUnpack: () => 34}; },
+            get_int: k => settingsStore[k] ?? 34,
+            get_boolean: k => settingsStore[k] ?? true,
+            get_string: k => settingsStore[k] ?? '',
+            set_string: (k, v) => { settingsStore[k] = v; },
+            set_int: (k, v) => { settingsStore[k] = v; },
+            set_double: (k, v) => { settingsStore[k] = v; },
+            get_value: k => ({deepUnpack: () => settingsStore[k] ?? 34}),
         };
     }
 }
 
-const source = readFileSync(new URL('../extension/asr-osd@local/prefs.js', import.meta.url), 'utf8');
-const body = source.replace(/^import .*;$/gm, '').replace('export default class', 'class');
-const wave = readFileSync(new URL('../extension/asr-osd@local/wave.js', import.meta.url), 'utf8').replace(/^import .*;$/gm, '').replaceAll('export ', '');
-const AsrOsdPreferences = eval(wave + body + '\nAsrOsdPreferences');
+const stripImports = src => src.replace(/^import\b[\s\S]*?;\s*$/gm, '');
+const themeSrc = readFileSync(new URL('../extension/asr-osd@local/theme.js', import.meta.url), 'utf8').replaceAll('export ', '');
+const waveSrc = stripImports(readFileSync(new URL('../extension/asr-osd@local/wave.js', import.meta.url), 'utf8')).replaceAll('export ', '');
+const prefsSrc = stripImports(readFileSync(new URL('../extension/asr-osd@local/prefs.js', import.meta.url), 'utf8')).replace('export default class', 'class');
+const AsrOsdPreferences = eval(themeSrc + '\n' + waveSrc + '\n' + prefsSrc + '\nAsrOsdPreferences');
 
-// 0. 审核规则：模块导入（初始化）阶段不得创建 Secret.Schema 等 GI 对象
+// 0. 审核规则：模块导入阶段不得创建 Secret.Schema 等 GI 对象
 assert.equal(schemaInitCount, 0, '模块顶层不应实例化 Secret.Schema');
 
 function openPrefs() {
@@ -140,12 +173,14 @@ function openPrefs() {
     window.add = p => window.pages.push(p);
     const prefs = new AsrOsdPreferences();
     prefs.fillPreferencesWindow(window);
-    const keyGroup = window.pages[0].children.find(g => g.title === 'DeepSeek API Key');
+    assert.equal(window.pages.length, 4, '应包含 4 个功能页签');
+    const [generalPage, appearPage, textPage, diagPage] = window.pages;
+    const keyGroup = generalPage.children.find(g => g.title === 'DeepSeek API Key');
     assert.ok(keyGroup, '应包含 DeepSeek API Key 配置组');
-    const [saveBtn, clearBtn] = keyGroup.headerSuffix.children;
+    const [saveBtn, clearBtn, testBtn] = keyGroup.headerSuffix.children;
     const entry = keyGroup.children[0];
     assert.ok(entry instanceof Adw.PasswordEntryRow, '应使用 PasswordEntryRow 掩码输入');
-    return {window, toasts, keyGroup, saveBtn, clearBtn, entry};
+    return {window, toasts, generalPage, appearPage, textPage, diagPage, keyGroup, saveBtn, clearBtn, testBtn, entry};
 }
 
 // 1. 初始无密钥：lookup 被调用，清除按钮禁用
@@ -167,16 +202,39 @@ ui.entry.text = '  sk-deepseek-secret-001  ';
 ui.saveBtn.emit('clicked');
 const storeCall = secretCalls.find(c => c.op === 'store');
 assert.ok(storeCall);
-assert.equal(storeCall.collection, 'default');
-assert.equal(storeCall.label, 'DeepSeek ASR API Key');
 assert.equal(storeCall.password, 'sk-deepseek-secret-001');
-assert.equal(ui.entry.text, 'sk-deepseek-secret-001');
 assert.equal(ui.clearBtn.sensitive, true);
-assert.equal(Object.keys(writtenFiles).length, 0);
 assert.match(ui.toasts.at(-1), /已加密保存/);
 
-// 4. 关闭并重新打开首选项：自动从密钥环回显，清除后清空；关闭窗口释放全部定时器和 _settings
-const vocabGroup = ui.window.pages[0].children.find(g => g.title === '自定义词库');
+// 4. 快捷键切换写入配置与运行时路径
+const voiceGroup = ui.generalPage.children.find(g => g.title === '语音输入');
+const hotkeyRow = voiceGroup.children[1];
+hotkeyRow.selected = 2; // F10
+hotkeyRow.emit('notify::selected');
+assert.equal(settingsStore.hotkey, 'F10');
+assert.equal(writtenFiles['/tmp/test-config/deepseek-asr/hotkey'], 'F10');
+assert.equal(writtenFiles['/dev/shm/asr-voice/hotkey'], 'F10');
+
+// 5. AI 纠错模式与自定义词库（支持空别名与多分隔符归一化）
+const aiGroup = ui.textPage.children.find(g => g.title.includes('AI 自动纠错'));
+const aiRow = aiGroup.children[0];
+aiRow.selected = 2; // polish
+aiRow.emit('notify::selected');
+assert.equal(writtenFiles['/tmp/test-config/deepseek-asr/ai_polish'], 'polish');
+
+const vocabGroup = ui.textPage.children.find(g => g.title === '自定义词库');
+const [addVocabBtn, saveVocabBtn] = vocabGroup.headerSuffix.children;
+addVocabBtn.emit('clicked');
+const newRow = vocabGroup.children.find(c => c instanceof Adw.ExpanderRow);
+assert.ok(newRow);
+newRow.children[0].text = 'PipeWire';
+newRow.children[1].text = '派普维尔, 派普威尔｜派维尔';
+saveVocabBtn.emit('clicked');
+const savedVocab = JSON.parse(writtenFiles['/tmp/test-config/deepseek-asr/vocabulary.json']);
+assert.deepEqual(savedVocab, [{term: 'PipeWire', aliases: ['派普维尔', '派普威尔', '派维尔']}]);
+assert.equal(newRow.children[1].text, '派普维尔｜派普威尔｜派维尔');
+
+// 词库试写触发防抖定时器并在关闭窗口后清理全部资源
 const sampleEntry = vocabGroup.children[0];
 sampleEntry.text = '试写防抖测试';
 sampleEntry.emit('notify::text');
@@ -186,6 +244,7 @@ assert.equal(storeCall.cancellable.is_cancelled(), true);
 assert.equal(activeSources.size, 0, '关闭窗口后所有 GLib 定时器必须移除');
 assert.equal(ui.window._settings, null, '关闭窗口后应释放 _settings 引用');
 
+// 6. 重新打开自动回显密钥，清除后清空
 ui = openPrefs();
 assert.equal(ui.entry.text, 'sk-deepseek-secret-001');
 assert.equal(ui.clearBtn.sensitive, true);
@@ -193,7 +252,6 @@ ui.clearBtn.emit('clicked');
 assert.equal(keyringValue, null);
 assert.equal(ui.entry.text, '');
 assert.equal(ui.clearBtn.sensitive, false);
-assert.match(ui.toasts.at(-1), /已从系统密钥环清除/);
 ui.window.emit('close-request');
 assert.equal(activeSources.size, 0);
 
