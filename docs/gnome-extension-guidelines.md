@@ -59,7 +59,7 @@
 | --- | --- | --- |
 | `uuid` | 已使用 `asr-osd@myflycat.github.com` | 符合全局唯一域名格式要求 |
 | `metadata.json` 的 `url` | 未设置 | 建议指向项目源码仓库 URL |
-| 开源许可证 | 仓库暂无 `LICENSE` | EGO 强制要求与 `GPL-2.0-or-later` 兼容 |
+| 开源许可证 | 已添加根目录 `LICENSE`（`GPL-2.0-or-later`） | EGO 强制要求与 `GPL-2.0-or-later` 兼容 |
 | 外部依赖架构 | 依赖 `~/.local/bin/asr-voice` 与 Rime Lua 补丁 | EGO 通常要求扩展本身可独立运行，不鼓励依赖外部未打包脚本及独立配置文件 |
 
 ---
