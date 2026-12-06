@@ -142,6 +142,18 @@ export function buildAppearancePage(settings, window, tracker) {
 
     function applyPreviewTheme() {
         const p = currentPalette();
+        const darkBtnCss = p.id === 'system-light'
+            ? ''
+            : `
+                .asr-stage .linked button:not(.suggested-action) {
+                    background-color: rgba(255, 255, 255, 0.08);
+                    color: rgba(255, 255, 255, 0.88);
+                    border-color: rgba(255, 255, 255, 0.14);
+                }
+                .asr-stage .linked button:not(.suggested-action):hover {
+                    background-color: rgba(255, 255, 255, 0.16);
+                }
+            `;
         if (cssProvider) {
             cssProvider.load_from_string(`
                 .asr-stage {
@@ -149,6 +161,7 @@ export function buildAppearancePage(settings, window, tracker) {
                     border-radius: 12px;
                     padding: 18px 16px;
                 }
+                ${darkBtnCss}
                 .asr-preview-pill {
                     background-color: ${p.bg};
                     border: 1px solid ${p.border};

@@ -14,7 +14,6 @@ export default class AsrOsdPreferences extends ExtensionPreferences {
         const settings = this.getSettings();
         window._settings = settings;   // 防止被 GC
 
-        window.set_default_size(680, 740);
         window.search_enabled = true;
 
         const tracker = createTracker(window);

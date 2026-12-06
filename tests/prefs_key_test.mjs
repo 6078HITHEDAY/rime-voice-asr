@@ -331,11 +331,34 @@ assert.equal(writtenFiles['/dev/shm/asr-voice/hotkey'], 'F10');
 
 const micRow = voiceGroup.children[2];
 assert.equal(micRow.title, '录音麦克风');
-assert.equal(micRow.model[0], '跟随系统默认（Built-in Mic）');
+assert.equal(micRow.model[0], '跟随系统默认');
+assert.equal(micRow.model[1], 'Built-in Mic（默认）');
 assert.equal(micRow.model[2], 'USB Studio Mic');
 micRow.selected = 2;
 micRow.emit('notify::selected');
 assert.equal(writtenFiles['/tmp/test-config/deepseek-asr/audio_target'], 'alsa_input.usb_mic');
+
+// 长控制器前缀且 nick 唯一时精简为 nick；同名 nick 冲突时保留完整 description
+const prevSources = mockDevicesPayload.sources;
+mockDevicesPayload = {
+    ...mockDevicesPayload,
+    default_source: 'pci_mic1',
+    sources: [
+        {name: 'pci_mic1', description: 'Alder Lake PCH-P High Definition Audio Controller Digital Microphone', nick: 'Digital Microphone', is_default: true},
+        {name: 'pci_mic2', description: 'Alder Lake PCH-P High Definition Audio Controller Stereo Microphone', nick: 'Stereo Microphone', is_default: false},
+        {name: 'usb_a', description: 'Logitech USB Audio Analog Mono', nick: 'Analog Mono', is_default: false},
+        {name: 'usb_b', description: 'Blue Yeti USB Audio Analog Mono', nick: 'Analog Mono', is_default: false},
+    ],
+};
+micRow.suffix.emit('clicked');
+assert.deepEqual(micRow.model, [
+    '跟随系统默认',
+    'Digital Microphone（默认）',
+    'Stereo Microphone',
+    'Logitech USB Audio Analog Mono',
+    'Blue Yeti USB Audio Analog Mono',
+]);
+mockDevicesPayload = {...mockDevicesPayload, default_source: 'alsa_input.default_mic', sources: prevSources};
 
 // 5. AI 纠错模式与自定义词库（支持空别名与多分隔符归一化）
 const aiGroup = ui.textPage.children.find(g => g.title.includes('AI 自动纠错'));

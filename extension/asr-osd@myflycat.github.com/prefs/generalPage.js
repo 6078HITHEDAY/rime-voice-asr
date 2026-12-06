@@ -252,11 +252,27 @@ export function buildGeneralPage(settings, window, tracker) {
                 const sources = Array.isArray(info.sources) ? info.sources : [];
                 const rawSaved = info.selected || readConfig('audio_target', '').trim();
                 const saved = rawSaved === 'auto' ? '' : rawSaved;
-                const def = sources.find(s => s.is_default || s.name === info.default_source);
-                const labels = [def ? `跟随系统默认（${def.nick || def.description}）` : '跟随系统默认'];
+                const nickCounts = new Map();
+                for (const src of sources) {
+                    const nick = (src.nick || '').trim();
+                    if (nick)
+                        nickCounts.set(nick, (nickCounts.get(nick) || 0) + 1);
+                }
+                const formatMicLabel = src => {
+                    const desc = (src.description || '').trim();
+                    const nick = (src.nick || '').trim();
+                    const raw = desc || nick || src.name;
+                    if (nick && nickCounts.get(nick) === 1 &&
+                        (raw.length > 28 || (desc.endsWith(nick) && desc.length > nick.length + 1)))
+                        return nick;
+                    return raw;
+                };
+                const labels = ['跟随系统默认'];
                 const values = [''];
                 for (const src of sources) {
-                    labels.push(src.description || src.nick || src.name);
+                    const baseLabel = formatMicLabel(src);
+                    const isDef = Boolean(src.is_default || (info.default_source && src.name === info.default_source));
+                    labels.push(isDef ? `${baseLabel}（默认）` : baseLabel);
                     values.push(src.name);
                 }
                 if (saved && !values.includes(saved)) {
