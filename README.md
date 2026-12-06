@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/icon.png" alt="rime-voice-asr" width="128" height="128" />
+
 # rime-voice-asr
 
 **为 GNOME 上的 IBus Rime 提供按住说话的语音输入**
