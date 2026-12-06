@@ -5,6 +5,8 @@ local mock_files = {
   ["/dev/shm/asr-voice/enabled"] = "1\n",
   ["/dev/shm/asr-voice/state"] = "idle\n",
   ["/dev/shm/asr-voice/hotkey"] = "F9\n",
+  ["/dev/shm/asr-voice/learn_rime"] = "0\n",
+  ["/dev/shm/asr-voice/context"] = "code\t1000\n",
 }
 local mock_responses = {}
 local mock_time = 1000
@@ -21,6 +23,16 @@ io.open = function(path, mode)
         if fmt == "*l" then return (content:match("^([^\n]*)")) end
         return content
       end,
+      seek = function() return #content end,
+      close = function() end,
+    }
+  end
+  if (mode == "a" or mode == "w") and path == "/dev/shm/asr-voice/learn_queue.jsonl" then
+    if mode == "w" then
+      mock_files[path] = ""
+    end
+    return {
+      write = function(_, s) mock_files[path] = (mock_files[path] or "") .. s end,
       close = function() end,
     }
   end
@@ -53,10 +65,37 @@ end
 
 local function make_env()
   local commits = {}
+  local commit_cb = nil
+  local disconnected = false
+  local ctx = {
+    _committed = "",
+    get_commit_text = function(self) return self._committed end,
+    commit_notifier = {
+      connect = function(_, cb)
+        commit_cb = cb
+        return {
+          disconnect = function()
+            disconnected = true
+            commit_cb = nil
+          end,
+        }
+      end,
+    },
+  }
   return {
     commits = commits,
+    is_disconnected = function() return disconnected end,
+    simulate_rime_commit = function(text)
+      ctx._committed = text
+      if commit_cb then commit_cb(ctx) end
+    end,
     engine = {
-      commit_text = function(_, text) table.insert(commits, text) end,
+      context = ctx,
+      commit_text = function(_, text)
+        table.insert(commits, text)
+        ctx._committed = text
+        if commit_cb then commit_cb(ctx) end
+      end,
     },
   }
 end
@@ -177,6 +216,47 @@ mock_responses = { sid6 .. "\n", "err: 识别超时\n\n" }
 assert(M.func(make_key("F10"), envA) == 1)
 assert(M.func(make_key("Release+F10"), envA) == 1)
 assert(table.concat(logs, ""):find("stop result=err: 识别超时", 1, true), "expected stop result in log")
+
+-- 10. Rime commit_notifier 学习队列：开关关闭时不写入，开启后记录打字与语音后退格改错
+local envL = make_env()
+M.init(envL)
+envL.simulate_rime_commit("万象")
+assert(mock_files["/dev/shm/asr-voice/learn_queue.jsonl"] == nil, "learn_rime=0 时不应写入队列")
+
+mock_files["/dev/shm/asr-voice/learn_rime"] = "1\n"
+mock_time = mock_time + 2
+local sid7 = string.rep("1", 32)
+mock_responses = { sid7 .. "\n", "ok\n帮我看下万向\n" }
+assert(M.func(make_key("F10"), envL) == 1)
+assert(M.func(make_key("Release+F10"), envL) == 1)
+-- 语音自身上屏不得自循环入队
+assert(mock_files["/dev/shm/asr-voice/learn_queue.jsonl"] == nil)
+
+-- 15 秒内按 BackSpace 两次应透传 (kNoop=2)，随后 Rime 补打记为 after_voice=true
+assert(M.func(make_key("BackSpace"), envL) == 2)
+assert(M.func(make_key("BackSpace"), envL) == 2)
+envL.simulate_rime_commit("万象")
+local q1 = mock_files["/dev/shm/asr-voice/learn_queue.jsonl"] or ""
+assert(q1:find('"term":"万象"', 1, true) ~= nil)
+assert(q1:find('"after_voice":true', 1, true) ~= nil)
+assert(q1:find('"backspaces":2', 1, true) ~= nil)
+assert(q1:find('"app_id":"code"', 1, true) ~= nil)
+
+-- 过滤纯数字、空白、单字节
+envL.simulate_rime_commit("12345")
+envL.simulate_rime_commit("a")
+envL.simulate_rime_commit("hi there")
+assert(mock_files["/dev/shm/asr-voice/learn_queue.jsonl"] == q1)
+
+-- 超过 15 秒后普通打字记为 after_voice=false
+mock_time = mock_time + 20
+envL.simulate_rime_commit("PipeWire")
+local q2 = mock_files["/dev/shm/asr-voice/learn_queue.jsonl"] or ""
+assert(q2:find('"term":"PipeWire"', 1, true) ~= nil)
+assert(q2:find('"after_voice":false', 1, true) ~= nil)
+
+M.fini(envL)
+assert(envL.is_disconnected() == true)
 
 io.open, io.popen, os.time = real_open, real_popen, real_time
 print("lua_processor_test: ALL OK")

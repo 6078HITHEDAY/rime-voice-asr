@@ -74,6 +74,30 @@ const Gio = {
                         stdout = JSON.stringify(mockDevicesPayload);
                     } else if (args[0] === 'dict' && args[1] === 'status') {
                         stdout = JSON.stringify({installed: false, char_count: 0, total_terms: 0, enabled_terms: 0, sources: []});
+                    } else if (args[0] === 'learn') {
+                        if (args[1] === 'reset') {
+                            stdout = JSON.stringify({
+                                adaptive_enabled: settingsStore['adaptive-learning'],
+                                rime_learn_enabled: settingsStore['adaptive-rime-learn'],
+                                current_app: '',
+                                dominant_label: '',
+                                app_count: 0,
+                                domains: [],
+                                user_terms: [],
+                                blocked_count: 0,
+                            });
+                        } else {
+                            stdout = JSON.stringify({
+                                adaptive_enabled: settingsStore['adaptive-learning'],
+                                rime_learn_enabled: settingsStore['adaptive-rime-learn'],
+                                current_app: 'code',
+                                dominant_label: '万象名人专词',
+                                app_count: 1,
+                                domains: [{name: 'mingren', label: '万象名人专词', enabled: true, hits: 5.2, app_hits: 3.1, weight: 2.1}],
+                                user_terms: [{term: 'Rime', py: '', hits: 3, edit_hits: 1, pinned: args[1] === 'pin' && args[3] === '1', last_app: 'code', active: true}],
+                                blocked_count: args[1] === 'block' ? 1 : 0,
+                            });
+                        }
                     } else if (args[0] === 'history') {
                         stdout = '[]';
                     } else if (args[0] === 'stats') {
@@ -213,6 +237,8 @@ const settingsStore = {
     gate: -50,
     attack: 0.6,
     release: 0.22,
+    'adaptive-learning': false,
+    'adaptive-rime-learn': false,
 };
 const settingsHandlers = new Map();
 let nextSettingsId = 1;
@@ -228,6 +254,7 @@ class ExtensionPreferences {
             get_boolean: k => settingsStore[k] ?? true,
             get_string: k => settingsStore[k] ?? '',
             set_string: (k, v) => { settingsStore[k] = v; },
+            set_boolean: (k, v) => { settingsStore[k] = Boolean(v); },
             set_int: (k, v) => { settingsStore[k] = v; },
             set_double: (k, v) => { settingsStore[k] = v; },
             get_value: k => ({deepUnpack: () => settingsStore[k] ?? 34}),
@@ -319,14 +346,53 @@ assert.equal(writtenFiles['/tmp/test-config/deepseek-asr/ai_polish'], 'polish');
 
 const vocabGroup = ui.textPage.children.find(g => g.title === '自定义词库');
 const [addVocabBtn, saveVocabBtn] = vocabGroup.headerSuffix.children;
+
+// 5.1 智能场景与自适应学习组：默认关闭、子开关随主开关联动、一键移入自定义词库
+const adaptiveGroup = ui.textPage.children.find(g => g.title === '智能场景与自适应学习');
+assert.ok(adaptiveGroup, '应包含智能场景与自适应学习组');
+const adaptiveRow = adaptiveGroup.children[0];
+const rimeLearnRow = adaptiveGroup.children[1];
+const domainExpander = adaptiveGroup.children[2];
+const termsExpander = adaptiveGroup.children[3];
+assert.equal(adaptiveRow.active, false);
+assert.equal(rimeLearnRow.active, false);
+assert.equal(rimeLearnRow.sensitive, false);
+assert.match(domainExpander.subtitle, /主导领域：万象名人专词/);
+assert.equal(termsExpander.children.length, 1);
+
+adaptiveRow.active = true;
+adaptiveRow.emit('notify::active');
+assert.equal(rimeLearnRow.sensitive, true);
+assert.equal(writtenFiles['/tmp/test-config/deepseek-asr/adaptive_learning'], '1');
+assert.equal(writtenFiles['/dev/shm/asr-voice/adaptive'], '1');
+assert.equal(writtenFiles['/dev/shm/asr-voice/learn_rime'], '0');
+
+rimeLearnRow.active = true;
+rimeLearnRow.emit('notify::active');
+assert.equal(writtenFiles['/tmp/test-config/deepseek-asr/adaptive_rime_learn'], '1');
+assert.equal(writtenFiles['/dev/shm/asr-voice/learn_rime'], '1');
+
+// 点击“移入自定义词库”按钮应新增草稿词条
+const learnedRow = termsExpander.children[0];
+const [pinTermBtn, moveTermBtn, blockTermBtn] = learnedRow.suffixes;
+moveTermBtn.emit('clicked');
+assert.ok(vocabGroup.children.some(c => c instanceof Adw.ExpanderRow && c.children[0].text === 'Rime'));
+pinTermBtn.emit('clicked');
+assert.ok(helperCalls.some(c => c[0] === 'learn' && c[1] === 'pin' && c[2] === 'Rime'));
+blockTermBtn.emit('clicked');
+assert.ok(helperCalls.some(c => c[0] === 'learn' && c[1] === 'block' && c[2] === 'Rime'));
+const [, resetLearnBtn] = adaptiveGroup.headerSuffix.children;
+resetLearnBtn.emit('clicked');
+assert.ok(helperCalls.some(c => c[0] === 'learn' && c[1] === 'reset'));
+
 addVocabBtn.emit('clicked');
-const newRow = vocabGroup.children.find(c => c instanceof Adw.ExpanderRow);
+const newRow = vocabGroup.children.findLast(c => c instanceof Adw.ExpanderRow);
 assert.ok(newRow);
 newRow.children[0].text = 'PipeWire';
 newRow.children[1].text = '派普维尔, 派普威尔｜派维尔';
 saveVocabBtn.emit('clicked');
 const savedVocab = JSON.parse(writtenFiles['/tmp/test-config/deepseek-asr/vocabulary.json']);
-assert.deepEqual(savedVocab, [{term: 'PipeWire', aliases: ['派普维尔', '派普威尔', '派维尔']}]);
+assert.deepEqual(savedVocab, [{term: 'Rime', aliases: []}, {term: 'PipeWire', aliases: ['派普维尔', '派普威尔', '派维尔']}]);
 assert.equal(newRow.children[1].text, '派普维尔｜派普威尔｜派维尔');
 
 // 词库试写触发防抖定时器并在关闭窗口后清理全部资源；切换页签时暂停预览动画

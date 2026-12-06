@@ -18,8 +18,36 @@ const SETTINGS = {
   attack: 0.6,
   release: 0.22,
   'voice-enabled': true,
+  'adaptive-learning': false,
+  'adaptive-rime-learn': false,
 };
 let settingsCbs = [];
+
+let focusWindow = {
+  get_wm_class() { return 'Code'; },
+  get_wm_class_instance() { return 'code'; },
+  get_title() { throw new Error('must never read window title'); },
+};
+const displayHandlers = new Map();
+let nextDisplayHandlerId = 1;
+globalThis.global = {
+  display: {
+    get_focus_window: () => focusWindow,
+    connect(sig, cb) {
+      const id = nextDisplayHandlerId++;
+      displayHandlers.set(id, {sig, cb});
+      return id;
+    },
+    disconnect(id) {
+      displayHandlers.delete(id);
+    },
+    emit(sig) {
+      for (const h of displayHandlers.values()) {
+        if (h.sig === sig) h.cb();
+      }
+    },
+  },
+};
 
 let NOW_US = Date.now() * 1000;
 const Cairo = {Operator: {CLEAR: 0}, LineCap: {ROUND: 1}, LineJoin: {ROUND: 1}};
@@ -90,6 +118,15 @@ const Gio = {
         },
         replace_contents_finish() {
           return [true, ''];
+        },
+        delete_async(_prio, cancellable, cb) {
+          if (cancellable?.is_cancelled())
+            return;
+          delete files[path];
+          cb(this, {ok: true});
+        },
+        delete_finish() {
+          return true;
         },
       };
     },
@@ -349,9 +386,48 @@ SETTINGS['osd-offset'] = 400; fireSettings();
 assert.equal(ext._cfg.osdOffset, 260);
 SETTINGS['osd-offset'] = 110; fireSettings();
 
+// 场景感知默认关闭：不监听焦点窗口，不写 context
+const CONTEXT = "/dev/shm/asr-voice/context";
+const ADAPTIVE = "/dev/shm/asr-voice/adaptive";
+const LEARN_RIME = "/dev/shm/asr-voice/learn_rime";
+assert.equal(files[ADAPTIVE], "0");
+assert.equal(files[LEARN_RIME], "0");
+assert.equal(displayHandlers.size, 0);
+assert.equal(Object.hasOwn(files, CONTEXT), false);
+
+// 开启场景感知：连接 notify::focus-window，只读 wm_class（不读 title），规范化写入 context
+SETTINGS['adaptive-learning'] = true; fireSettings();
+assert.equal(files[ADAPTIVE], "1");
+assert.equal(files[LEARN_RIME], "0");
+assert.equal(displayHandlers.size, 1);
+assert.match(files[CONTEXT], /^code\t\d+\n$/);
+
+focusWindow = {
+  get_wm_class() { return 'WeChat Desktop! '; },
+  get_title() { throw new Error('must never read window title'); },
+};
+globalThis.global.display.emit('notify::focus-window');
+assert.match(files[CONTEXT], /^wechat-desktop\t\d+\n$/);
+
+SETTINGS['adaptive-rime-learn'] = true; fireSettings();
+assert.equal(files[LEARN_RIME], "1");
+
+// 关闭场景感知：立即断开监听并删除 context，同时强制关闭 learn_rime
+SETTINGS['adaptive-learning'] = false; fireSettings();
+assert.equal(displayHandlers.size, 0);
+assert.equal(files[ADAPTIVE], "0");
+assert.equal(files[LEARN_RIME], "0");
+assert.equal(Object.hasOwn(files, CONTEXT), false);
+
 // 停用彻底清理
+SETTINGS['adaptive-learning'] = true; fireSettings();
+assert.equal(displayHandlers.size, 1);
 const cancellableBeforeDisable = ext._cancellable;
 ext.disable();
+assert.equal(displayHandlers.size, 0);
+assert.equal(Object.hasOwn(files, CONTEXT), false);
+assert.equal(files[ADAPTIVE], "0");
+assert.equal(files[LEARN_RIME], "0");
 assert.equal(cancellableBeforeDisable.is_cancelled(), true);
 assert.equal(ext._cancellable, null);
 assert.equal(files[ENABLED], "0");

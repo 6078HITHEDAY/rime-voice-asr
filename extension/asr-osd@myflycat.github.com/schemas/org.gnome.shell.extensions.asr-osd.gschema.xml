@@ -87,5 +87,15 @@
       <summary>落音平滑系数</summary>
       <description>越小回落越慢。</description>
     </key>
+    <key name="adaptive-learning" type="b">
+      <default>false</default>
+      <summary>启用场景感知与领域自适应</summary>
+      <description>默认关闭。开启后仅在本地读取当前焦点应用标识（不读取窗口标题），按长期偏好、当前应用与近期话题动态调整已启用词库权重。</description>
+    </key>
+    <key name="adaptive-rime-learn" type="b">
+      <default>false</default>
+      <summary>从 Rime 打字与改错中学习个人专词</summary>
+      <description>默认关闭（需先启用场景感知）。在本地记录 Rime 上屏低频新词及语音后退格改错词，用于优化 AI 纠错提示。</description>
+    </key>
   </schema>
 </schemalist>

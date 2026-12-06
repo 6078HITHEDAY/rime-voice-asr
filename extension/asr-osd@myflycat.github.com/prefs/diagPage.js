@@ -145,6 +145,9 @@ export function buildHistoryDiagPage(_settings, window, tracker) {
                 : '未安装，请运行 install.sh'],
             ['IBus Rime 进程', report.rime_running ? '运行中' : '未检测到活跃 ibus-engine-rime 进程'],
             ['个人词库与万象索引', `${report.vocabulary_count || 0} 条个人词 · 外部专词 ${(report.lexicon?.enabled_terms) || 0} 条`],
+            ['场景自适应学习', report.adaptive?.adaptive_enabled
+                ? `已开启（${report.adaptive.rime_learn_enabled ? '含 Rime 学习' : '仅场景加权'} · 个人词 ${report.adaptive.active_user_terms || 0} 条）`
+                : '未开启（默认关闭）'],
         ];
         for (const [title, subtitle] of items) {
             const row = new Adw.ActionRow({title, subtitle});

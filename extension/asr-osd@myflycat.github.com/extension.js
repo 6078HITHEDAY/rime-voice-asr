@@ -28,6 +28,9 @@ const STATE_FILE = `${RUNDIR}/state`;
 const LEVEL_FILE = `${RUNDIR}/level`;
 const ENABLED_FILE = `${RUNDIR}/enabled`;
 const HOTKEY_FILE = `${RUNDIR}/hotkey`;
+const CONTEXT_FILE = `${RUNDIR}/context`;
+const ADAPTIVE_FILE = `${RUNDIR}/adaptive`;
+const LEARN_RIME_FILE = `${RUNDIR}/learn_rime`;
 
 const ACTIVE_POLL_MS = 33;      // 活跃态 ~30 FPS 丝滑动画；空闲态自动停止定时器（0 轮询）
 const BADGE_SIZE = 20;
@@ -119,6 +122,9 @@ export default class AsrOsd extends Extension {
         this._levelFile = Gio.File.new_for_path(LEVEL_FILE);
         this._enabledFile = Gio.File.new_for_path(ENABLED_FILE);
         this._hotkeyFile = Gio.File.new_for_path(HOTKEY_FILE);
+        this._contextFile = Gio.File.new_for_path(CONTEXT_FILE);
+        this._adaptiveFile = Gio.File.new_for_path(ADAPTIVE_FILE);
+        this._learnRimeFile = Gio.File.new_for_path(LEARN_RIME_FILE);
         this._sessionFile = Gio.File.new_for_path(`${RUNDIR}/session.json`);
         this._state = {kind: 'idle', extra: '', serial: '', detail: '', flag: ''};
         this._stateReading = false;
@@ -138,10 +144,14 @@ export default class AsrOsd extends Extension {
         this._timer = 0;
         this._monitor = null;
         this._monitorId = 0;
+        this._focusId = 0;
+        this._lastAppId = null;
         this._pendingKey = null;
         this._pendingSince = 0;
         this._enabledValue = null;
         this._hotkeyValue = null;
+        this._adaptiveValue = null;
+        this._learnRimeValue = null;
 
         this._applyTheme();
 
@@ -157,11 +167,13 @@ export default class AsrOsd extends Extension {
             this._applyTheme();
             this._writeEnabled();
             this._writeHotkey();
+            this._writeAdaptiveFlags();
             this._place();
         });
 
         this._writeEnabled();
         this._writeHotkey();
+        this._writeAdaptiveFlags();
 
         try {
             const dir = Gio.File.new_for_path(RUNDIR);
@@ -186,6 +198,13 @@ export default class AsrOsd extends Extension {
 
     disable() {
         this._writeEnabled('0', true);
+        this._writeAdaptiveFlags('0', '0', true);
+        if (this._focusId && globalThis.global?.display) {
+            globalThis.global.display.disconnect(this._focusId);
+            this._focusId = 0;
+        }
+        this._lastAppId = null;
+        this._clearContextFile(true);
         if (this._cancellable) {
             this._cancellable.cancel();
             this._cancellable = null;
@@ -229,6 +248,9 @@ export default class AsrOsd extends Extension {
         this._levelFile = null;
         this._enabledFile = null;
         this._hotkeyFile = null;
+        this._contextFile = null;
+        this._adaptiveFile = null;
+        this._learnRimeFile = null;
         this._sessionFile = null;
         this._state = null;
         this._stateReading = false;
@@ -240,6 +262,9 @@ export default class AsrOsd extends Extension {
         this._palette = null;
         this._enabledValue = null;
         this._hotkeyValue = null;
+        this._adaptiveValue = null;
+        this._learnRimeValue = null;
+        this._lastAppId = null;
         this._hiding = false;
         this._lastKey = null;
         this._lastText = '';
@@ -365,6 +390,87 @@ export default class AsrOsd extends Extension {
         this._writeTextAsync(this._hotkeyFile, hotkey, this._cancellable, 'asr-osd 写 hotkey 失败');
     }
 
+    _normalizeAppId(raw) {
+        return String(raw || '')
+            .trim()
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 48);
+    }
+
+    _clearContextFile(onDisable = false) {
+        if (!this._contextFile)
+            return;
+        const cancellable = onDisable ? null : this._cancellable;
+        this._contextFile.delete_async(GLib.PRIORITY_DEFAULT, cancellable, (f, res) => {
+            try {
+                f.delete_finish(res);
+            } catch (e) {
+                if (!cancellable?.is_cancelled() && !e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+                    console.error(e, 'asr-osd 清理 context 失败');
+            }
+        });
+    }
+
+    _updateFocusApp() {
+        if (!this._cfg?.adaptiveLearning || !this._contextFile)
+            return;
+        const win = globalThis.global?.display?.get_focus_window?.();
+        const raw = win?.get_wm_class?.() || win?.get_wm_class_instance?.() || '';
+        const appId = this._normalizeAppId(raw);
+        if (!appId || appId === this._lastAppId)
+            return;
+        this._lastAppId = appId;
+        this._writeTextAsync(
+            this._contextFile,
+            `${appId}\t${Math.floor(Date.now() / 1000)}\n`,
+            this._cancellable,
+            'asr-osd 写 context 失败'
+        );
+    }
+
+    _syncFocusMonitor() {
+        const enabled = Boolean(this._cfg?.adaptiveLearning);
+        const display = globalThis.global?.display;
+        if (enabled) {
+            if (!this._focusId && display) {
+                this._focusId = display.connect('notify::focus-window', () => this._updateFocusApp());
+                this._updateFocusApp();
+            }
+            return;
+        }
+        if (this._focusId && display) {
+            display.disconnect(this._focusId);
+            this._focusId = 0;
+        }
+        this._lastAppId = null;
+        this._clearContextFile();
+    }
+
+    _writeAdaptiveFlags(adaptiveOverride, learnOverride, onDisable = false) {
+        const adaptiveOn = adaptiveOverride !== undefined
+            ? String(adaptiveOverride) === '1'
+            : Boolean(this._cfg?.adaptiveLearning);
+        const learnOn = learnOverride !== undefined
+            ? String(learnOverride) === '1'
+            : (adaptiveOn && Boolean(this._cfg?.adaptiveRimeLearn));
+        const aVal = adaptiveOn ? '1' : '0';
+        const lVal = learnOn ? '1' : '0';
+        const cancellable = onDisable ? null : this._cancellable;
+
+        if (aVal !== this._adaptiveValue) {
+            this._adaptiveValue = aVal;
+            this._writeTextAsync(this._adaptiveFile, aVal, cancellable, 'asr-osd 写 adaptive 失败');
+        }
+        if (lVal !== this._learnRimeValue) {
+            this._learnRimeValue = lVal;
+            this._writeTextAsync(this._learnRimeFile, lVal, cancellable, 'asr-osd 写 learn_rime 失败');
+        }
+        if (!onDisable)
+            this._syncFocusMonitor();
+    }
+
     // ---------------------------------------------------------------- 配置
 
     _readCfg() {
@@ -382,6 +488,8 @@ export default class AsrOsd extends Extension {
                 gate: -50,
                 attack: 0.6,
                 release: 0.22,
+                adaptiveLearning: false,
+                adaptiveRimeLearn: false,
             };
         }
         return {
@@ -396,6 +504,8 @@ export default class AsrOsd extends Extension {
             gate: s.get_int('gate'),
             attack: s.get_double('attack'),
             release: s.get_double('release'),
+            adaptiveLearning: Boolean(s.get_boolean('adaptive-learning')),
+            adaptiveRimeLearn: Boolean(s.get_boolean('adaptive-rime-learn')),
         };
     }
 

@@ -11,6 +11,7 @@
   asr-voice history [--clear] 查看或清空本次会话内存盘历史记录
   asr-voice stats            查看今日及累计识别统计
   asr-voice dict ...         管理独立万象/外部专名词库（status/sync/import/toggle/clear）
+  asr-voice learn ...        管理场景感知与自适应词库（status/flush/pin/block/delete/reset）
   asr-voice devices [--json] 列出可用 PipeWire 音频输入设备
   asr-voice check [--api] [--json] 检查系统依赖、配置、Rime 接入及 API 连通性
 
@@ -62,6 +63,7 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config", "dee
 DATADIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share", "deepseek-asr")
 DICTS_DIR = DATADIR / "dicts"
 LEXICON_DB = DATADIR / "lexicon.db"
+ADAPTIVE_DB = None
 WAIT_SECONDS = 18
 MAX_BYTES = 8 * 1024 * 1024
 LOGDIR = str(Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state", "deepseek-asr"))
@@ -118,12 +120,36 @@ DICT_METADATA = {
 
 _PINYIN_RE = re.compile(r"[^a-z]")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+.-]{1,15}")
+_APP_ID_RE = re.compile(r"^[a-z0-9._-]{1,48}$")
+
+COMMON_DICT_SOURCES = ("jichu", "base")
+DOMAIN_HALF_LIFE_DAYS = 30.0
+TOPIC_WINDOW_SECONDS = 600
+TOPIC_MAX_ITEMS = 5
+ADAPTIVE_USER_TERM_CAP = 6
 
 
 # ---------------------------------------------------------------- 基础设施
 
 def _history_file():
     return Path(RUNDIR, "history.json")
+
+
+def _session_context_file():
+    return Path(RUNDIR, "session_context.json")
+
+
+def _learn_queue_file():
+    return Path(RUNDIR, "learn_queue.jsonl")
+
+
+def _adaptive_db_path(adaptive_db_path=None):
+    if adaptive_db_path is not None:
+        return Path(adaptive_db_path)
+    if ADAPTIVE_DB is not None:
+        return Path(ADAPTIVE_DB)
+    return Path(DATADIR) / "adaptive.db"
 
 
 def _stats_file():
@@ -318,6 +344,42 @@ def history_enabled():
         return (CONFIG / "history_enabled").read_text(encoding="utf-8").strip() != "0"
     except (OSError, UnicodeError):
         return True
+
+
+def _read_flag_setting(runtime_name, config_name):
+    for p in (Path(RUNDIR, runtime_name), CONFIG / config_name):
+        try:
+            if p.exists():
+                return p.read_text(encoding="utf-8").strip() == "1"
+        except (OSError, UnicodeError):
+            pass
+    return False
+
+
+def read_adaptive_settings():
+    adaptive_on = _read_flag_setting("adaptive", "adaptive_learning")
+    if not adaptive_on:
+        return False, False
+    rime_learn_on = _read_flag_setting("learn_rime", "adaptive_rime_learn")
+    return True, rime_learn_on
+
+
+def read_current_app_id():
+    try:
+        raw = Path(RUNDIR, "context").read_text(encoding="utf-8").splitlines()[0]
+    except (OSError, UnicodeError, IndexError):
+        return ""
+    parts = raw.split("\t")
+    if len(parts) < 2:
+        return ""
+    app_id = parts[0].strip().lower()
+    if not _APP_ID_RE.fullmatch(app_id):
+        return ""
+    try:
+        float(parts[1].strip())
+    except ValueError:
+        return ""
+    return app_id
 
 
 def read_audio_target():
@@ -565,6 +627,7 @@ def rebuild_lexicon_db(dicts_dir=None, db_path=None):
         if term_rows:
             conn.executemany("INSERT INTO terms (term, py, source, weight) VALUES (?, ?, ?, ?)", term_rows)
         conn.execute("CREATE INDEX idx_terms_py ON terms (py, source, weight DESC)")
+        conn.execute("CREATE INDEX idx_terms_term ON terms (term, source)")
         if source_meta:
             conn.executemany(
                 "INSERT INTO sources (name, label, count, enabled, updated_at) VALUES (?, ?, ?, ?, ?)",
@@ -576,108 +639,738 @@ def rebuild_lexicon_db(dicts_dir=None, db_path=None):
     os.replace(tmp_db, dpath)
 
 
-def recall_lexicon_terms(text, max_terms=15, db_path=None):
-    dpath = Path(db_path) if db_path is not None else LEXICON_DB
-    if not text or not dpath.exists():
-        return []
-    runs = _CJK_RUN_RE.findall(text)
-    if not runs:
-        return []
+def _open_adaptive_db(adaptive_db_path=None, readonly=False):
+    dpath = _adaptive_db_path(adaptive_db_path)
+    if readonly:
+        if not dpath.exists():
+            return None
+        return sqlite3.connect(f"file:{dpath}?mode=ro", uri=True)
+    dpath.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(dpath))
+    try:
+        os.chmod(dpath, 0o600)
+    except OSError:
+        pass
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS domain_stats ("
+        "source TEXT PRIMARY KEY, hits REAL NOT NULL DEFAULT 0.0, updated_at INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS app_domain_stats ("
+        "app_id TEXT NOT NULL, source TEXT NOT NULL, hits REAL NOT NULL DEFAULT 0.0, "
+        "updated_at INTEGER NOT NULL, PRIMARY KEY (app_id, source))"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS user_terms ("
+        "term TEXT PRIMARY KEY, py TEXT NOT NULL DEFAULT '', hits INTEGER NOT NULL DEFAULT 0, "
+        "edit_hits INTEGER NOT NULL DEFAULT 0, last_app TEXT NOT NULL DEFAULT '', "
+        "updated_at INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, "
+        "blocked INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_user_terms_py "
+        "ON user_terms (py, blocked, pinned DESC, edit_hits DESC, hits DESC)"
+    )
+    conn.commit()
+    return conn
 
+
+def _decayed_hits(hits, updated_at, now=None, half_life_days=DOMAIN_HALF_LIFE_DAYS):
+    cur = int(time.time()) if now is None else int(now)
+    age = max(0, cur - int(updated_at or cur))
+    return float(hits or 0.0) * (0.5 ** (age / (half_life_days * 86400.0)))
+
+
+def _read_topic_context(now=None):
+    cur = int(time.time()) if now is None else int(now)
+    cutoff = cur - TOPIC_WINDOW_SECONDS
+    try:
+        items = json.loads(_session_context_file().read_text(encoding="utf-8"))
+        if not isinstance(items, list):
+            return []
+    except (OSError, ValueError, UnicodeError):
+        return []
+    valid = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        ts = int(item.get("ts") or 0)
+        if ts >= cutoff:
+            valid.append(item)
+    return valid[-TOPIC_MAX_ITEMS:]
+
+
+def _append_topic_context(sources, terms, app_id="", now=None):
+    if not sources and not terms:
+        return
+    cur = int(time.time()) if now is None else int(now)
+    try:
+        ensure_dir()
+        with _file_lock(Path(RUNDIR, "session_context.lock")):
+            items = _read_topic_context(now=cur)
+            items.append({
+                "ts": cur,
+                "app_id": app_id or "",
+                "sources": list(dict.fromkeys(sources))[:10],
+                "terms": list(dict.fromkeys(terms))[:15],
+            })
+            items = items[-TOPIC_MAX_ITEMS:]
+            sf = _session_context_file()
+            tmp = sf.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(sf)
+    except OSError:
+        pass
+
+
+def compute_domain_weights(enabled_sources, app_id="", adaptive_db_path=None, now=None):
+    cur = int(time.time()) if now is None else int(now)
+    sources = [s for s in (enabled_sources or []) if s]
+    if not sources:
+        return {}, ""
+
+    long_map = {}
+    app_map = {}
+    try:
+        conn = _open_adaptive_db(adaptive_db_path, readonly=True)
+    except sqlite3.Error:
+        conn = None
+    if conn is not None:
+        try:
+            for src, hits, updated_at in conn.execute("SELECT source, hits, updated_at FROM domain_stats"):
+                long_map[src] = _decayed_hits(hits, updated_at, now=cur)
+            if app_id:
+                for src, hits, updated_at in conn.execute(
+                    "SELECT source, hits, updated_at FROM app_domain_stats WHERE app_id = ?",
+                    (app_id,),
+                ):
+                    app_map[src] = _decayed_hits(hits, updated_at, now=cur)
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    topic_map = {}
+    for item in _read_topic_context(now=cur):
+        age = max(0, cur - int(item.get("ts") or cur))
+        recency = max(0.0, 1.0 - (age / float(TOPIC_WINDOW_SECONDS)))
+        for src in item.get("sources") or []:
+            topic_map[src] = topic_map.get(src, 0.0) + recency
+
+    weights = {}
+    for src in sources:
+        if src in COMMON_DICT_SOURCES:
+            weights[src] = 1.0
+            continue
+        long_val = long_map.get(src, 0.0)
+        app_val = app_map.get(src, 0.0)
+        topic_val = topic_map.get(src, 0.0)
+        w_long = min(2.5, max(0.8, 0.9 + 0.55 * math.log1p(long_val)))
+        w_app = min(2.8, 1.0 + 0.65 * math.log1p(app_val))
+        w_topic = min(2.2, 1.0 + 0.5 * math.log1p(topic_val))
+        weights[src] = round(w_long * w_app * w_topic, 3)
+
+    ranked = sorted(
+        [(src, w) for src, w in weights.items() if src not in COMMON_DICT_SOURCES],
+        key=lambda kv: kv[1],
+        reverse=True,
+    )
+    dominant = ""
+    if ranked:
+        best_src, best_w = ranked[0]
+        second_w = ranked[1][1] if len(ranked) > 1 else 0.0
+        if best_w >= 1.8 and (second_w <= 0.0 or best_w >= second_w * 1.25):
+            dominant = best_src
+    return weights, dominant
+
+
+def _extract_lookup_tokens(text):
+    tokens = []
+    seen = set()
+    for run in _CJK_RUN_RE.findall(text or ""):
+        n = len(run)
+        for i in range(n):
+            for length in range(2, min(7, n - i + 1)):
+                sub = run[i:i + length]
+                if sub not in seen:
+                    seen.add(sub)
+                    tokens.append(sub)
+                    if len(tokens) >= 200:
+                        return tokens
+    for tok in _ASCII_TOKEN_RE.findall(text or ""):
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+            if len(tokens) >= 240:
+                break
+    return tokens
+
+
+def _scan_lexicon_domains(text, lexicon_db_path=None):
+    dpath = Path(lexicon_db_path) if lexicon_db_path is not None else LEXICON_DB
+    tokens = _extract_lookup_tokens(text)
+    if not tokens or not dpath.exists():
+        return {}, []
     try:
         conn = sqlite3.connect(f"file:{dpath}?mode=ro", uri=True)
     except sqlite3.Error:
-        return []
-
+        return {}, []
     try:
-        enabled_sources = [r[0] for r in conn.execute("SELECT name FROM sources WHERE enabled = 1")]
-        if not enabled_sources:
-            return []
-
-        unique_chars = sorted({ch for run in runs for ch in run})
-        if not unique_chars:
-            return []
-        placeholders = ",".join("?" for _ in unique_chars)
-        char_pys = {}
-        for ch, py in conn.execute(
-            f"SELECT ch, py FROM chars WHERE ch IN ({placeholders}) ORDER BY weight DESC",
-            unique_chars,
-        ):
-            lst = char_pys.setdefault(ch, [])
-            if py not in lst and len(lst) < 2:
-                lst.append(py)
-
-        candidate_pys = []
-        seen_py = set()
-        poly_entries = []
-        max_candidates = 1200
-        for run in runs:
-            n = len(run)
-            for i in range(n):
-                for length in range(2, min(7, n - i + 1)):
-                    sub = run[i:i + length]
-                    opts = [char_pys.get(ch) for ch in sub]
-                    if not all(opts):
-                        continue
-                    base = [o[0] for o in opts]
-                    base_py = " ".join(base)
-                    if base_py not in seen_py:
-                        seen_py.add(base_py)
-                        candidate_pys.append(base_py)
-                        if len(candidate_pys) >= max_candidates:
-                            break
-                    if any(len(o) > 1 for o in opts):
-                        poly_entries.append((base, opts))
-                if len(candidate_pys) >= max_candidates:
-                    break
-            if len(candidate_pys) >= max_candidates:
-                break
-
-        if len(candidate_pys) < max_candidates:
-            for base, opts in poly_entries:
-                added = 0
-                for idx, o in enumerate(opts):
-                    if len(o) > 1:
-                        alt = list(base)
-                        alt[idx] = o[1]
-                        alt_py = " ".join(alt)
-                        if alt_py not in seen_py:
-                            seen_py.add(alt_py)
-                            candidate_pys.append(alt_py)
-                            added += 1
-                            if len(candidate_pys) >= max_candidates or added >= 3:
-                                break
-                if len(candidate_pys) >= max_candidates:
-                    break
-
-        if not candidate_pys:
-            return []
-
-        src_ph = ",".join("?" for _ in enabled_sources)
-        rows = []
-        for start in range(0, len(candidate_pys), 300):
-            chunk = candidate_pys[start:start + 300]
-            py_ph = ",".join("?" for _ in chunk)
-            rows.extend(conn.execute(
-                f"SELECT term, weight FROM terms WHERE py IN ({py_ph}) AND source IN ({src_ph}) "
-                f"ORDER BY weight DESC LIMIT 80",
-                [*chunk, *enabled_sources],
-            ).fetchall())
+        enabled = [
+            r[0] for r in conn.execute("SELECT name FROM sources WHERE enabled = 1")
+            if r[0] not in COMMON_DICT_SOURCES
+        ]
+        if not enabled:
+            return {}, []
+        src_ph = ",".join("?" for _ in enabled)
+        matched_pairs = set()
+        for start in range(0, len(tokens), 120):
+            chunk = tokens[start:start + 120]
+            tok_ph = ",".join("?" for _ in chunk)
+            for term, src in conn.execute(
+                f"SELECT term, source FROM terms WHERE term IN ({tok_ph}) AND source IN ({src_ph})",
+                [*chunk, *enabled],
+            ):
+                matched_pairs.add((term, src))
     except sqlite3.Error:
-        return []
+        return {}, []
     finally:
         conn.close()
 
-    dedup = {}
-    for term, weight in rows:
-        if term in text:
-            continue
-        prev = dedup.get(term)
-        if prev is None or weight > prev:
-            dedup[term] = weight
+    counts = {}
+    matched_terms = []
+    seen_terms = set()
+    for term, src in matched_pairs:
+        counts[src] = counts.get(src, 0) + 1
+        if term not in seen_terms:
+            seen_terms.add(term)
+            matched_terms.append(term)
+    return counts, matched_terms
 
-    ranked = sorted(dedup.items(), key=lambda kv: (len(kv[0]), kv[1]), reverse=True)
-    return [term for term, _ in ranked[:max_terms]]
+
+def _is_common_word(term, lexicon_conn):
+    if lexicon_conn is None or not term:
+        return False
+    ph = ",".join("?" for _ in COMMON_DICT_SOURCES)
+    try:
+        row = lexicon_conn.execute(
+            f"SELECT 1 FROM terms WHERE term = ? AND source IN ({ph}) LIMIT 1",
+            (term, *COMMON_DICT_SOURCES),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def _infer_term_pinyin(term, lexicon_conn):
+    if lexicon_conn is None or not term or not all(_is_cjk_char(c) for c in term):
+        return ""
+    try:
+        row = lexicon_conn.execute(
+            "SELECT py FROM terms WHERE term = ? AND py != '' ORDER BY weight DESC LIMIT 1",
+            (term,),
+        ).fetchone()
+        if row and row[0]:
+            return row[0]
+        chars = sorted(set(term))
+        ph = ",".join("?" for _ in chars)
+        cmap = {}
+        for ch, py in lexicon_conn.execute(
+            f"SELECT ch, py FROM chars WHERE ch IN ({ph}) ORDER BY weight DESC",
+            chars,
+        ):
+            if ch not in cmap:
+                cmap[ch] = py
+        sylls = [cmap.get(c, "") for c in term]
+        return " ".join(sylls) if all(sylls) else ""
+    except sqlite3.Error:
+        return ""
+
+
+def _fuzzy_pinyin_syllable(syllable):
+    s = (syllable or "").strip().lower()
+    if not s:
+        return ""
+    for old, new in (("zh", "z"), ("ch", "c"), ("sh", "s")):
+        if s.startswith(old):
+            s = new + s[len(old):]
+            break
+    if s.startswith("l"):
+        s = "n" + s[1:]
+    elif s.startswith("f"):
+        s = "h" + s[1:]
+    for old, new in (("ing", "in"), ("eng", "en"), ("ang", "an")):
+        if s.endswith(old):
+            s = s[:-len(old)] + new
+            break
+    return s
+
+
+def _matches_voice_homophone(term, py, voice_text, lexicon_conn):
+    if not term or not py or not voice_text or lexicon_conn is None:
+        return False
+    if term in voice_text or not all(_is_cjk_char(c) for c in term):
+        return False
+    target_sylls = py.split()
+    target_fuzzy = [_fuzzy_pinyin_syllable(s) for s in target_sylls]
+    n = len(term)
+    runs = _CJK_RUN_RE.findall(voice_text)
+    if not runs:
+        return False
+    chars = sorted({c for run in runs for c in run})
+    if not chars:
+        return False
+    try:
+        ph = ",".join("?" for _ in chars)
+        char_pys = {}
+        for ch, cpy in lexicon_conn.execute(
+            f"SELECT ch, py FROM chars WHERE ch IN ({ph}) ORDER BY weight DESC",
+            chars,
+        ):
+            lst = char_pys.setdefault(ch, [])
+            if cpy not in lst and len(lst) < 2:
+                lst.append(cpy)
+    except sqlite3.Error:
+        return False
+    for run in runs:
+        if len(run) < n:
+            continue
+        for i in range(len(run) - n + 1):
+            sub = run[i:i + n]
+            if sub == term:
+                continue
+            opts = [char_pys.get(c) for c in sub]
+            if not all(opts):
+                continue
+            if all(target_sylls[k] in opts[k] for k in range(n)):
+                return True
+            if all(target_fuzzy[k] in (_fuzzy_pinyin_syllable(o) for o in opts[k]) for k in range(n)):
+                return True
+    return False
+
+
+def _is_valid_learn_term(raw):
+    term = (raw or "").strip()
+    if len(term) < 2 or len(term) > 12:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 for ch in term):
+        return ""
+    if term.isdigit():
+        return ""
+    if all(unicodedata.category(ch).startswith(("P", "S", "Z", "C")) for ch in term):
+        return ""
+    has_cjk = any(_is_cjk_char(ch) for ch in term)
+    if not has_cjk:
+        if not any(ch.isalpha() for ch in term):
+            return ""
+        has_upper = any("A" <= ch <= "Z" for ch in term)
+        has_lower = any("a" <= ch <= "z" for ch in term)
+        has_digit = any(ch.isdigit() for ch in term)
+        has_sym = any(not ch.isalnum() for ch in term)
+        if len(term) >= 8 and has_upper and has_lower and has_digit and has_sym:
+            return ""
+    return term
+
+
+def _add_domain_vote(aconn, src, delta, app_id="", now=None):
+    cur = int(time.time()) if now is None else int(now)
+    row = aconn.execute("SELECT hits, updated_at FROM domain_stats WHERE source = ?", (src,)).fetchone()
+    prev = _decayed_hits(row[0], row[1], now=cur) if row else 0.0
+    aconn.execute(
+        "INSERT INTO domain_stats (source, hits, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(source) DO UPDATE SET hits = excluded.hits, updated_at = excluded.updated_at",
+        (src, round(prev + delta, 4), cur),
+    )
+    if app_id:
+        arow = aconn.execute(
+            "SELECT hits, updated_at FROM app_domain_stats WHERE app_id = ? AND source = ?",
+            (app_id, src),
+        ).fetchone()
+        aprev = _decayed_hits(arow[0], arow[1], now=cur) if arow else 0.0
+        aconn.execute(
+            "INSERT INTO app_domain_stats (app_id, source, hits, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(app_id, source) DO UPDATE SET hits = excluded.hits, updated_at = excluded.updated_at",
+            (app_id, src, round(aprev + delta, 4), cur),
+        )
+
+
+def flush_learn_queue(queue_path=None, lexicon_db_path=None, adaptive_db_path=None, now=None):
+    qpath = Path(queue_path) if queue_path is not None else _learn_queue_file()
+    if not qpath.exists():
+        return 0
+    lines = []
+    try:
+        ensure_dir()
+        with _file_lock(Path(RUNDIR, "learn_queue.lock")):
+            if not qpath.exists():
+                return 0
+            raw_lines = qpath.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = raw_lines[:200]
+            rest = raw_lines[200:]
+            if rest:
+                tmp = qpath.with_suffix(".tmp")
+                tmp.write_text("\n".join(rest) + "\n", encoding="utf-8")
+                tmp.replace(qpath)
+            else:
+                qpath.unlink(missing_ok=True)
+    except OSError:
+        return 0
+
+    if not lines:
+        return 0
+
+    dpath = Path(lexicon_db_path) if lexicon_db_path is not None else LEXICON_DB
+    lex_conn = None
+    enabled_domain_sources = []
+    if dpath.exists():
+        try:
+            lex_conn = sqlite3.connect(f"file:{dpath}?mode=ro", uri=True)
+            enabled_domain_sources = [
+                r[0] for r in lex_conn.execute("SELECT name FROM sources WHERE enabled = 1")
+                if r[0] not in COMMON_DICT_SOURCES
+            ]
+        except sqlite3.Error:
+            lex_conn = None
+
+    aconn = _open_adaptive_db(adaptive_db_path, readonly=False)
+    processed = 0
+    default_now = int(time.time()) if now is None else int(now)
+    try:
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            term = _is_valid_learn_term(ev.get("term"))
+            if not term:
+                continue
+            ev_ts = int(ev.get("ts") or default_now)
+            after_voice = bool(ev.get("after_voice"))
+            voice_text = str(ev.get("voice_text") or "")
+            raw_app = str(ev.get("app_id") or "").strip().lower()
+            app_id = raw_app if _APP_ID_RE.fullmatch(raw_app) else ""
+
+            if lex_conn is not None and enabled_domain_sources:
+                src_ph = ",".join("?" for _ in enabled_domain_sources)
+                try:
+                    matched_srcs = [
+                        r[0] for r in lex_conn.execute(
+                            f"SELECT DISTINCT source FROM terms WHERE term = ? AND source IN ({src_ph})",
+                            [term, *enabled_domain_sources],
+                        )
+                    ]
+                except sqlite3.Error:
+                    matched_srcs = []
+                vote = 1.5 if after_voice else 0.8
+                for src in matched_srcs:
+                    _add_domain_vote(aconn, src, vote, app_id=app_id, now=ev_ts)
+
+            if not after_voice and _is_common_word(term, lex_conn):
+                processed += 1
+                continue
+
+            existing = aconn.execute(
+                "SELECT py, hits, edit_hits, last_app, blocked FROM user_terms WHERE term = ?",
+                (term,),
+            ).fetchone()
+            if existing and existing[4]:
+                processed += 1
+                continue
+
+            py = (existing[0] if existing else "") or _infer_term_pinyin(term, lex_conn)
+            edit_inc = 0
+            if after_voice:
+                edit_inc = 2 if _matches_voice_homophone(term, py, voice_text, lex_conn) else 1
+
+            new_hits = (existing[1] if existing else 0) + 1
+            new_edits = (existing[2] if existing else 0) + edit_inc
+            new_app = app_id or (existing[3] if existing else "")
+            aconn.execute(
+                "INSERT INTO user_terms (term, py, hits, edit_hits, last_app, updated_at, pinned, blocked) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, 0) "
+                "ON CONFLICT(term) DO UPDATE SET "
+                "py = excluded.py, hits = excluded.hits, edit_hits = excluded.edit_hits, "
+                "last_app = excluded.last_app, updated_at = excluded.updated_at",
+                (term, py, new_hits, new_edits, new_app, ev_ts),
+            )
+            processed += 1
+        aconn.commit()
+    finally:
+        aconn.close()
+        if lex_conn is not None:
+            lex_conn.close()
+    return processed
+
+
+def record_domain_feedback(text, app_id="", lexicon_db_path=None, adaptive_db_path=None, now=None):
+    if not text:
+        return {}
+    cur = int(time.time()) if now is None else int(now)
+    clean_app = app_id.strip().lower() if _APP_ID_RE.fullmatch((app_id or "").strip().lower()) else ""
+    counts, matched_terms = _scan_lexicon_domains(text, lexicon_db_path=lexicon_db_path)
+    if not counts and not matched_terms:
+        return {}
+    aconn = _open_adaptive_db(adaptive_db_path, readonly=False)
+    try:
+        for src, cnt in counts.items():
+            _add_domain_vote(aconn, src, min(3.0, float(cnt)), app_id=clean_app, now=cur)
+        aconn.commit()
+    finally:
+        aconn.close()
+    _append_topic_context(list(counts.keys()), matched_terms, app_id=clean_app, now=cur)
+    return counts
+
+
+def _build_candidate_pinyins(text, conn):
+    runs = _CJK_RUN_RE.findall(text or "")
+    if not runs:
+        return []
+    unique_chars = sorted({ch for run in runs for ch in run})
+    if not unique_chars:
+        return []
+    placeholders = ",".join("?" for _ in unique_chars)
+    char_pys = {}
+    for ch, py in conn.execute(
+        f"SELECT ch, py FROM chars WHERE ch IN ({placeholders}) ORDER BY weight DESC",
+        unique_chars,
+    ):
+        lst = char_pys.setdefault(ch, [])
+        if py not in lst and len(lst) < 2:
+            lst.append(py)
+
+    candidate_pys = []
+    seen_py = set()
+    poly_entries = []
+    max_candidates = 1200
+    for run in runs:
+        n = len(run)
+        for i in range(n):
+            for length in range(2, min(7, n - i + 1)):
+                sub = run[i:i + length]
+                opts = [char_pys.get(ch) for ch in sub]
+                if not all(opts):
+                    continue
+                base = [o[0] for o in opts]
+                base_py = " ".join(base)
+                if base_py not in seen_py:
+                    seen_py.add(base_py)
+                    candidate_pys.append(base_py)
+                    if len(candidate_pys) >= max_candidates:
+                        break
+                if any(len(o) > 1 for o in opts):
+                    poly_entries.append((base, opts))
+            if len(candidate_pys) >= max_candidates:
+                break
+        if len(candidate_pys) >= max_candidates:
+            break
+
+    if len(candidate_pys) < max_candidates:
+        for base, opts in poly_entries:
+            added = 0
+            for idx, o in enumerate(opts):
+                if len(o) > 1:
+                    alt = list(base)
+                    alt[idx] = o[1]
+                    alt_py = " ".join(alt)
+                    if alt_py not in seen_py:
+                        seen_py.add(alt_py)
+                        candidate_pys.append(alt_py)
+                        added += 1
+                        if len(candidate_pys) >= max_candidates or added >= 3:
+                            break
+            if len(candidate_pys) >= max_candidates:
+                break
+    return candidate_pys
+
+
+def _recall_user_terms(candidate_pys, text, app_id="", adaptive_db_path=None,
+                       lex_conn=None, limit=ADAPTIVE_USER_TERM_CAP):
+    recalled = []
+    seen = set()
+    try:
+        aconn = _open_adaptive_db(adaptive_db_path, readonly=True)
+    except sqlite3.Error:
+        aconn = None
+    if aconn is not None:
+        try:
+            if candidate_pys:
+                for start in range(0, len(candidate_pys), 300):
+                    chunk = candidate_pys[start:start + 300]
+                    py_ph = ",".join("?" for _ in chunk)
+                    for (term,) in aconn.execute(
+                        f"SELECT term FROM user_terms WHERE blocked = 0 "
+                        f"AND (pinned = 1 OR edit_hits >= 1 OR hits >= 2) "
+                        f"AND py IN ({py_ph}) "
+                        f"ORDER BY pinned DESC, edit_hits DESC, hits DESC, updated_at DESC LIMIT 30",
+                        chunk,
+                    ):
+                        if term not in text and term not in seen:
+                            seen.add(term)
+                            recalled.append(term)
+                            if len(recalled) >= limit:
+                                return recalled
+            # 英文/混排专名（py == ''）：高优固定或语音改错学习词，优先匹配当前应用
+            ascii_cap = min(3, max(0, limit - len(recalled)))
+            if ascii_cap > 0:
+                ascii_rows = aconn.execute(
+                    "SELECT term, last_app FROM user_terms WHERE blocked = 0 AND py = '' "
+                    "AND (pinned = 1 OR edit_hits >= 1) "
+                    "ORDER BY (CASE WHEN last_app = ? AND last_app != '' THEN 1 ELSE 0 END) DESC, "
+                    "pinned DESC, edit_hits DESC, updated_at DESC LIMIT 12",
+                    (app_id or "",),
+                ).fetchall()
+                for term, _ in ascii_rows[:ascii_cap]:
+                    if term not in text and term not in seen:
+                        seen.add(term)
+                        recalled.append(term)
+                        if len(recalled) >= limit:
+                            return recalled
+        except sqlite3.Error:
+            pass
+        finally:
+            aconn.close()
+
+    # 短期话题（2 分钟内）中刚出现过的词补充优先位（中文词需匹配当前拼音候选）
+    now = int(time.time())
+    cand_set = set(candidate_pys or ())
+    for item in reversed(_read_topic_context(now=now)):
+        if now - int(item.get("ts") or 0) > 120:
+            continue
+        for term in item.get("terms") or []:
+            if not term or term in text or term in seen:
+                continue
+            if all(_is_cjk_char(c) for c in term):
+                if not cand_set:
+                    continue
+                tpy = _infer_term_pinyin(term, lex_conn)
+                if not tpy or tpy not in cand_set:
+                    continue
+            seen.add(term)
+            recalled.append(term)
+            if len(recalled) >= limit:
+                return recalled
+    return recalled
+
+
+def recall_lexicon_terms(text, max_terms=15, db_path=None, adaptive=False, app_id="",
+                         adaptive_db_path=None, return_meta=False):
+    dpath = Path(db_path) if db_path is not None else LEXICON_DB
+    if not text:
+        return ([], {}) if return_meta else []
+    if not adaptive and not dpath.exists():
+        return ([], {}) if return_meta else []
+
+    runs = _CJK_RUN_RE.findall(text)
+    if not adaptive and not runs:
+        return ([], {}) if return_meta else []
+
+    if not adaptive:
+        try:
+            conn = sqlite3.connect(f"file:{dpath}?mode=ro", uri=True)
+        except sqlite3.Error:
+            return ([], {}) if return_meta else []
+        try:
+            enabled_sources = [r[0] for r in conn.execute("SELECT name FROM sources WHERE enabled = 1")]
+            if not enabled_sources:
+                return ([], {}) if return_meta else []
+            candidate_pys = _build_candidate_pinyins(text, conn)
+            if not candidate_pys:
+                return ([], {}) if return_meta else []
+            src_ph = ",".join("?" for _ in enabled_sources)
+            rows = []
+            for start in range(0, len(candidate_pys), 300):
+                chunk = candidate_pys[start:start + 300]
+                py_ph = ",".join("?" for _ in chunk)
+                rows.extend(conn.execute(
+                    f"SELECT term, weight FROM terms WHERE py IN ({py_ph}) AND source IN ({src_ph}) "
+                    f"ORDER BY weight DESC LIMIT 80",
+                    [*chunk, *enabled_sources],
+                ).fetchall())
+        except sqlite3.Error:
+            return ([], {}) if return_meta else []
+        finally:
+            conn.close()
+
+        dedup = {}
+        for term, weight in rows:
+            if term in text:
+                continue
+            prev = dedup.get(term)
+            if prev is None or weight > prev:
+                dedup[term] = weight
+
+        ranked = sorted(dedup.items(), key=lambda kv: (len(kv[0]), kv[1]), reverse=True)
+        res = [term for term, _ in ranked[:max_terms]]
+        return (res, {}) if return_meta else res
+
+    # 自适应模式
+    enabled_sources = []
+    source_labels = {}
+    candidate_pys = []
+    static_rows = []
+    lex_conn = None
+    if dpath.exists():
+        try:
+            lex_conn = sqlite3.connect(f"file:{dpath}?mode=ro", uri=True)
+            for name, label, enabled in lex_conn.execute("SELECT name, label, enabled FROM sources"):
+                source_labels[name] = label
+                if enabled:
+                    enabled_sources.append(name)
+            if runs:
+                candidate_pys = _build_candidate_pinyins(text, lex_conn)
+            if candidate_pys and enabled_sources:
+                src_ph = ",".join("?" for _ in enabled_sources)
+                for start in range(0, len(candidate_pys), 300):
+                    chunk = candidate_pys[start:start + 300]
+                    py_ph = ",".join("?" for _ in chunk)
+                    static_rows.extend(lex_conn.execute(
+                        f"SELECT term, source, weight FROM terms WHERE py IN ({py_ph}) AND source IN ({src_ph}) "
+                        f"ORDER BY weight DESC LIMIT 120",
+                        [*chunk, *enabled_sources],
+                    ).fetchall())
+        except sqlite3.Error:
+            pass
+
+    try:
+        weights_map, dominant_source = compute_domain_weights(
+            enabled_sources, app_id=app_id, adaptive_db_path=adaptive_db_path
+        )
+        user_recalled = _recall_user_terms(
+            candidate_pys, text, app_id=app_id, adaptive_db_path=adaptive_db_path,
+            lex_conn=lex_conn, limit=min(max_terms, ADAPTIVE_USER_TERM_CAP),
+        )
+    finally:
+        if lex_conn is not None:
+            lex_conn.close()
+    seen = set(user_recalled)
+    scored = {}
+    for term, src, weight in static_rows:
+        if term in text or term in seen:
+            continue
+        base_score = len(term) * 1000.0 + math.log1p(max(0, weight)) * 100.0
+        w = weights_map.get(src, 1.0)
+        total = base_score * w
+        prev = scored.get(term)
+        if prev is None or total > prev:
+            scored[term] = total
+
+    ranked_static = [
+        term for term, _ in sorted(scored.items(), key=lambda kv: kv[1], reverse=True)
+    ]
+    merged = (user_recalled + ranked_static)[:max_terms]
+    meta = {
+        "app_id": app_id,
+        "dominant_source": dominant_source,
+        "dominant_label": source_labels.get(dominant_source, dominant_source) if dominant_source else "",
+        "domain_weights": weights_map,
+        "user_terms_recalled": user_recalled,
+    }
+    return (merged, meta) if return_meta else merged
 
 
 def dict_status(dicts_dir=None, db_path=None):
@@ -905,7 +1598,7 @@ def clean_text(text, preferences):
     return ("".join(out) + strip_marks(start, len(text))).strip()
 
 
-def polish_text(text, ai_mode, style_hint, hint_terms, deadline, key=None):
+def polish_text(text, ai_mode, style_hint, hint_terms, deadline, key=None, domain_hint=""):
     """使用 DeepSeek Flash（关闭思考模式）做语音识别后纠错；失败时无感降级回原文。"""
     if ai_mode not in ("light", "polish") or len((text or "").strip()) <= 2:
         return text, False, 0, ""
@@ -944,6 +1637,8 @@ def polish_text(text, ai_mode, style_hint, hint_terms, deadline, key=None):
                 break
     if clean_hints:
         sys_prompt += "\n专有名词标准写法参考（仅在语音语义匹配时采用）：" + "、".join(clean_hints)
+    if domain_hint:
+        sys_prompt += "\n当前领域参考：" + str(domain_hint).strip() + "（仅作语境参考）"
     if style_hint:
         sys_prompt += "\n用户风格补充：" + style_hint
 
@@ -1130,6 +1825,13 @@ def transcribe(audio, fmt, preferences, deadline):
 
             raw_cleaned = clean_text(raw_text, preferences)
             ai_mode, style_hint = read_ai_settings()
+            adaptive_on, rime_learn_on = read_adaptive_settings()
+            app_id = read_current_app_id() if adaptive_on else ""
+            if adaptive_on and rime_learn_on:
+                try:
+                    flush_learn_queue()
+                except Exception as e:  # noqa: BLE001
+                    log(f"flush_learn_queue error: {e}")
             used_ai = False
             ai_ms = 0
             final_text = raw_cleaned
@@ -1137,9 +1839,17 @@ def transcribe(audio, fmt, preferences, deadline):
             if ai_mode in ("light", "polish") and len(raw_text) > 2:
                 if _ACTIVE_SID and session().get("id") == _ACTIVE_SID:
                     write_state("polishing", int(time.time()), _ACTIVE_SID)
-                hints = load_vocabulary_terms() + recall_lexicon_terms(raw_text)
+                domain_hint = ""
+                if adaptive_on:
+                    recalled, recall_meta = recall_lexicon_terms(
+                        raw_text, adaptive=True, app_id=app_id, return_meta=True
+                    )
+                    domain_hint = recall_meta.get("dominant_label") or ""
+                else:
+                    recalled = recall_lexicon_terms(raw_text)
+                hints = load_vocabulary_terms() + recalled
                 polished_raw, used_ai, ai_ms, _ = polish_text(
-                    raw_text, ai_mode, style_hint, hints, deadline, key=key
+                    raw_text, ai_mode, style_hint, hints, deadline, key=key, domain_hint=domain_hint
                 )
                 if used_ai:
                     candidate = clean_text(polished_raw, preferences)
@@ -1159,6 +1869,11 @@ def transcribe(audio, fmt, preferences, deadline):
             record_stats(duration_ms, used_ai)
             if history_enabled():
                 record_history(final_text, raw_cleaned, was_changed, duration_ms, ai_ms)
+            if adaptive_on:
+                try:
+                    record_domain_feedback(final_text, app_id=app_id)
+                except Exception as e:  # noqa: BLE001
+                    log(f"record_domain_feedback error: {e}")
             return "ok", final_text
         except urllib.error.HTTPError as e:
             try:
@@ -1483,14 +2198,21 @@ def cmd_preview_polish():
     style_hint = str(draft.get("style_hint") or "").strip()
     terms = list(dict.fromkeys(aliases.values()))
     raw_cleaned = clean_text(raw, (mode, aliases))
-    recalled = recall_lexicon_terms(raw)
+    adaptive_on, _ = read_adaptive_settings()
+    app_id = read_current_app_id() if adaptive_on else ""
+    if adaptive_on:
+        recalled, recall_meta = recall_lexicon_terms(raw, adaptive=True, app_id=app_id, return_meta=True)
+    else:
+        recalled, recall_meta = recall_lexicon_terms(raw), {}
+    dominant_label = recall_meta.get("dominant_label") or ""
     used_ai = False
     latency_ms = 0
     err = ""
     polished_final = raw_cleaned
     if ai_mode in ("light", "polish") and len(raw.strip()) > 2:
         out, used_ai, latency_ms, err = polish_text(
-            raw, ai_mode, style_hint, terms + recalled, time.monotonic() + POLISH_TIMEOUT + 1.0
+            raw, ai_mode, style_hint, terms + recalled, time.monotonic() + POLISH_TIMEOUT + 1.0,
+            domain_hint=dominant_label,
         )
         if used_ai:
             candidate = clean_text(out, (mode, aliases))
@@ -1502,6 +2224,9 @@ def cmd_preview_polish():
         "polished": polished_final,
         "used_ai": used_ai,
         "recalled_terms": recalled,
+        "app_id": app_id,
+        "dominant_label": dominant_label,
+        "user_terms_recalled": recall_meta.get("user_terms_recalled") or [],
         "latency_ms": latency_ms,
         "error": err,
     }, ensure_ascii=False))
@@ -1572,6 +2297,16 @@ def format_check_report(report):
         lines.append(f"  ✓ 万象/外部词库: 已启用 {lex.get('enabled_terms', 0)} / {lex.get('total_terms', 0)} 条（单字 {lex.get('char_count', 0)}）")
     else:
         lines.append("  - 万象/外部词库: 未安装（可在首选项一键同步或导入）")
+
+    adp = report.get("adaptive") or {}
+    if adp.get("adaptive_enabled"):
+        rime_txt = "含 Rime 学习" if adp.get("rime_learn_enabled") else "仅场景加权"
+        lines.append(
+            f"  ✓ 场景自适应: 已开启（{rime_txt} · 个人词 {adp.get('active_user_terms', 0)} 条"
+            f" · 关联应用 {adp.get('app_count', 0)} 个）"
+        )
+    else:
+        lines.append("  - 场景自适应: 未开启（默认关闭，可在首选项启用）")
 
     schemas = report.get("rime_patched_schemas") or []
     lines.append(
@@ -1661,6 +2396,7 @@ def cmd_check(check_api=False, force_json=False):
                     "error": str(e),
                 }
 
+    adp_status = learn_status(flush=False)
     report = {
         "pw_cat": bool(shutil.which("pw-cat")),
         "secret_tool": bool(shutil.which("secret-tool")),
@@ -1673,6 +2409,12 @@ def cmd_check(check_api=False, force_json=False):
         "vocabulary_count": vocab_count,
         "vocabulary_error": vocab_err,
         "lexicon": dict_status(),
+        "adaptive": {
+            "adaptive_enabled": adp_status.get("adaptive_enabled", False),
+            "rime_learn_enabled": adp_status.get("rime_learn_enabled", False),
+            "active_user_terms": sum(1 for t in adp_status.get("user_terms") or [] if t.get("active")),
+            "app_count": adp_status.get("app_count", 0),
+        },
         "rime_lua_installed": lua_ok,
         "rime_patched_schemas": patched,
         "rime_running": rime_running,
@@ -1683,6 +2425,191 @@ def cmd_check(check_api=False, force_json=False):
     else:
         print(format_check_report(report))
     return 0
+
+
+def learn_status(lexicon_db_path=None, adaptive_db_path=None, flush=True, now=None):
+    cur = int(time.time()) if now is None else int(now)
+    adaptive_on, rime_learn_on = read_adaptive_settings()
+    if flush and adaptive_on and rime_learn_on:
+        flush_learn_queue(lexicon_db_path=lexicon_db_path, adaptive_db_path=adaptive_db_path, now=cur)
+    app_id = read_current_app_id() if adaptive_on else ""
+
+    lex_path = Path(lexicon_db_path) if lexicon_db_path is not None else LEXICON_DB
+    sources = []
+    enabled_sources = []
+    source_labels = {}
+    if lex_path.exists():
+        try:
+            lconn = sqlite3.connect(f"file:{lex_path}?mode=ro", uri=True)
+            try:
+                for name, label, count, enabled in lconn.execute(
+                    "SELECT name, label, count, enabled FROM sources ORDER BY enabled DESC, count DESC, name ASC"
+                ):
+                    source_labels[name] = label
+                    if name in COMMON_DICT_SOURCES:
+                        continue
+                    sources.append((name, label, count, bool(enabled)))
+                    if enabled:
+                        enabled_sources.append(name)
+            finally:
+                lconn.close()
+        except sqlite3.Error:
+            pass
+
+    weights_map, dominant_source = compute_domain_weights(
+        enabled_sources, app_id=app_id, adaptive_db_path=adaptive_db_path, now=cur
+    )
+
+    domain_hits = {}
+    app_hits = {}
+    app_count = 0
+    user_terms = []
+    blocked_count = 0
+    try:
+        aconn = _open_adaptive_db(adaptive_db_path, readonly=True)
+    except sqlite3.Error:
+        aconn = None
+    if aconn is not None:
+        try:
+            for src, hits, updated_at in aconn.execute("SELECT source, hits, updated_at FROM domain_stats"):
+                domain_hits[src] = round(_decayed_hits(hits, updated_at, now=cur), 2)
+            app_count = aconn.execute("SELECT COUNT(DISTINCT app_id) FROM app_domain_stats").fetchone()[0]
+            if app_id:
+                for src, hits, updated_at in aconn.execute(
+                    "SELECT source, hits, updated_at FROM app_domain_stats WHERE app_id = ?",
+                    (app_id,),
+                ):
+                    app_hits[src] = round(_decayed_hits(hits, updated_at, now=cur), 2)
+            for term, py, hits, edit_hits, last_app, updated_at, pinned in aconn.execute(
+                "SELECT term, py, hits, edit_hits, last_app, updated_at, pinned "
+                "FROM user_terms WHERE blocked = 0 "
+                "ORDER BY pinned DESC, edit_hits DESC, hits DESC, updated_at DESC LIMIT 80"
+            ):
+                user_terms.append({
+                    "term": term,
+                    "py": py,
+                    "hits": hits,
+                    "edit_hits": edit_hits,
+                    "pinned": bool(pinned),
+                    "last_app": last_app,
+                    "updated_at": updated_at,
+                    "active": bool(pinned or edit_hits >= 1 or hits >= 2),
+                })
+            blocked_count = aconn.execute("SELECT COUNT(*) FROM user_terms WHERE blocked = 1").fetchone()[0]
+        except sqlite3.Error:
+            pass
+        finally:
+            aconn.close()
+
+    domains = []
+    for name, label, _count, enabled in sources:
+        domains.append({
+            "name": name,
+            "label": label,
+            "enabled": enabled,
+            "hits": domain_hits.get(name, 0.0),
+            "app_hits": app_hits.get(name, 0.0),
+            "weight": weights_map.get(name, 1.0 if enabled else 0.0),
+        })
+    domains.sort(key=lambda d: (not d["enabled"], -d["weight"], -d["hits"], d["name"]))
+
+    return {
+        "adaptive_enabled": adaptive_on,
+        "rime_learn_enabled": rime_learn_on,
+        "current_app": app_id,
+        "dominant_source": dominant_source,
+        "dominant_label": source_labels.get(dominant_source, dominant_source) if dominant_source else "",
+        "app_count": app_count,
+        "domains": domains,
+        "user_terms": user_terms,
+        "blocked_count": blocked_count,
+    }
+
+
+def learn_pin(term, pinned=True, adaptive_db_path=None):
+    clean = str(term or "").strip()
+    if not clean:
+        raise ValueError("词条为空")
+    aconn = _open_adaptive_db(adaptive_db_path, readonly=False)
+    try:
+        cur_time = int(time.time())
+        aconn.execute(
+            "UPDATE user_terms SET pinned = ?, updated_at = ? WHERE term = ?",
+            (1 if pinned else 0, cur_time, clean),
+        )
+        aconn.commit()
+    finally:
+        aconn.close()
+    return learn_status(adaptive_db_path=adaptive_db_path, flush=False)
+
+
+def learn_block(term, adaptive_db_path=None):
+    clean = str(term or "").strip()
+    if not clean:
+        raise ValueError("词条为空")
+    aconn = _open_adaptive_db(adaptive_db_path, readonly=False)
+    try:
+        cur_time = int(time.time())
+        aconn.execute(
+            "INSERT INTO user_terms (term, py, hits, edit_hits, last_app, updated_at, pinned, blocked) "
+            "VALUES (?, '', 0, 0, '', ?, 0, 1) "
+            "ON CONFLICT(term) DO UPDATE SET blocked = 1, pinned = 0, updated_at = excluded.updated_at",
+            (clean, cur_time),
+        )
+        aconn.commit()
+    finally:
+        aconn.close()
+    return learn_status(adaptive_db_path=adaptive_db_path, flush=False)
+
+
+def learn_delete(term, adaptive_db_path=None):
+    clean = str(term or "").strip()
+    if not clean:
+        raise ValueError("词条为空")
+    dpath = _adaptive_db_path(adaptive_db_path)
+    if dpath.exists():
+        aconn = _open_adaptive_db(dpath, readonly=False)
+        try:
+            aconn.execute("DELETE FROM user_terms WHERE term = ?", (clean,))
+            aconn.commit()
+        finally:
+            aconn.close()
+    return learn_status(adaptive_db_path=adaptive_db_path, flush=False)
+
+
+def learn_reset(adaptive_db_path=None):
+    _adaptive_db_path(adaptive_db_path).unlink(missing_ok=True)
+    _session_context_file().unlink(missing_ok=True)
+    _learn_queue_file().unlink(missing_ok=True)
+    return learn_status(adaptive_db_path=adaptive_db_path, flush=False)
+
+
+def cmd_learn(args):
+    sub = args[0] if args else "status"
+    try:
+        if sub == "status":
+            print(json.dumps(learn_status(), ensure_ascii=False))
+            return 0
+        if sub == "flush":
+            print(json.dumps({"flushed": flush_learn_queue()}, ensure_ascii=False))
+            return 0
+        if sub == "pin" and len(args) >= 3:
+            pinned = args[2] in ("1", "true", "True", "yes")
+            print(json.dumps(learn_pin(args[1], pinned), ensure_ascii=False))
+            return 0
+        if sub == "block" and len(args) >= 2:
+            print(json.dumps(learn_block(args[1]), ensure_ascii=False))
+            return 0
+        if sub == "delete" and len(args) >= 2:
+            print(json.dumps(learn_delete(args[1]), ensure_ascii=False))
+            return 0
+        if sub == "reset":
+            print(json.dumps(learn_reset(), ensure_ascii=False))
+            return 0
+        raise ValueError("未知 learn 子命令")
+    except Exception as e:  # noqa: BLE001
+        print(json.dumps({"error": str(e)}, ensure_ascii=False))
+        return 1
 
 
 def cmd_dict(args):
@@ -1734,6 +2661,8 @@ def main(argv):
         return 0
     if cmd == "dict":
         return cmd_dict(argv[2:])
+    if cmd == "learn":
+        return cmd_learn(argv[2:])
     if cmd == "devices":
         return cmd_devices("--json" in argv[2:])
     if cmd == "check":

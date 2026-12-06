@@ -34,6 +34,7 @@ class AsrTests(unittest.TestCase):
             DATADIR=self.root / "data",
             DICTS_DIR=self.root / "data/dicts",
             LEXICON_DB=self.root / "data/lexicon.db",
+            ADAPTIVE_DB=None,
             log=lambda _: None,
         )
 
@@ -603,6 +604,208 @@ time.sleep(8)
         with patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "custom_state")}):
             fresh = runpy.run_path(str(SOURCE))["main"].__globals__
             self.assertEqual(fresh["LOGDIR"], str(self.root / "custom_state/deepseek-asr"))
+
+    def _build_adaptive_test_dicts(self):
+        ddir = self.root / "data/dicts"
+        ddir.mkdir(parents=True, exist_ok=True)
+        (ddir / "zi.dict.yaml").write_text(
+            "---\nname: zi\n...\n"
+            "李\tli\t100\n"
+            "里\tli\t90\n"
+            "四\tsi\t100\n"
+            "斯\tsi\t90\n"
+            "丝\tsi\t80\n"
+            "光\tguang\t100\n"
+            "广\tguang\t90\n"
+            "万\twan\t100\n"
+            "象\txiang\t100\n"
+            "向\txiang\t90\n"
+            "词\tci\t100\n"
+            "库\tku\t100\n"
+            "今\tjin\t100\n"
+            "天\ttian\t100\n",
+            encoding="utf-8",
+        )
+        (ddir / "jichu.dict.yaml").write_text(
+            "---\nname: jichu\n...\n"
+            "今天\tjin tian\t1000\n",
+            encoding="utf-8",
+        )
+        (ddir / "mingren.dict.yaml").write_text(
+            "---\nname: mingren\n...\n"
+            "李四光\tli si guang\t500\n"
+            "屠呦呦\ttu you you\t400\n",
+            encoding="utf-8",
+        )
+        (ddir / "tech.dict.yaml").write_text(
+            "---\nname: tech\n...\n"
+            "里斯广\tli si guang\t100\n"
+            "微内核\twei nei he\t100\n",
+            encoding="utf-8",
+        )
+        (ddir / "diming.dict.yaml").write_text(
+            "---\nname: diming\n...\n"
+            "里思广\tli si guang\t900\n",
+            encoding="utf-8",
+        )
+        self.api["rebuild_lexicon_db"]()
+        # 方案 A：手动关闭 diming，保持 jichu 默认关闭，仅启用 mingren 和 tech
+        self.api["dict_toggle"]("diming", False)
+
+    def test_adaptive_disabled_by_default_and_zero_side_effect(self):
+        self._build_adaptive_test_dicts()
+        self.assertEqual(self.api["read_adaptive_settings"](), (False, False))
+        # 非自适应模式只按静态权重排序，不创建 adaptive.db
+        res = self.api["recall_lexicon_terms"]("请找里丝光看看", max_terms=5)
+        self.assertEqual(res[0], "李四光")
+        self.assertNotIn("里思广", res)
+        self.assertFalse((self.root / "data/adaptive.db").exists())
+
+    def test_adaptive_three_layer_weights_decay_and_scheme_a(self):
+        self._build_adaptive_test_dicts()
+        (self.root / "adaptive").write_text("1\n", encoding="utf-8")
+        (self.root / "context").write_text("code\t1700000000\n", encoding="utf-8")
+        self.assertEqual(self.api["read_adaptive_settings"](), (True, False))
+        self.assertEqual(self.api["read_current_app_id"](), "code")
+
+        # 投票包含一个被手动关闭的 diming 词，验证方案 A 不会给关闭的词库投票或召回
+        now = int(time.time())
+        counts = self.api["record_domain_feedback"]("我们在写微内核，不是里思广", app_id="code", now=now)
+        self.assertIn("tech", counts)
+        self.assertNotIn("diming", counts)
+
+        # 再多投几次 tech 强化短期+应用+长期三层权重
+        for _ in range(3):
+            self.api["record_domain_feedback"]("微内核微内核", app_id="code", now=now)
+
+        terms, meta = self.api["recall_lexicon_terms"](
+            "帮我看下里丝光", max_terms=5, adaptive=True, app_id="code", return_meta=True
+        )
+        self.assertEqual(terms[0], "里斯广")
+        self.assertNotIn("里思广", terms)
+        self.assertEqual(meta["dominant_source"], "tech")
+
+        # 切到 wechat 且长期有 mingren 偏好时，mingren 胜出
+        aconn = self.api["_open_adaptive_db"](readonly=False)
+        try:
+            # 构造一个 90 天前的超老记录验证时间衰减不会压过近期强信号
+            self.api["_add_domain_vote"](aconn, "mingren", 6.0, app_id="wechat", now=now)
+            aconn.execute("UPDATE domain_stats SET hits = 100.0, updated_at = ? WHERE source = 'tech'", (now - 90 * 86400,))
+            aconn.commit()
+        finally:
+            aconn.close()
+        # 清理短期话题以便测试纯粹长期+应用切换
+        self.api["_session_context_file"]().unlink(missing_ok=True)
+        terms2, meta2 = self.api["recall_lexicon_terms"](
+            "帮我看下里丝光", max_terms=5, adaptive=True, app_id="wechat", return_meta=True
+        )
+        self.assertEqual(terms2[0], "李四光")
+        self.assertEqual(meta2["dominant_source"], "mingren")
+
+    def test_adaptive_rime_learn_queue_and_management(self):
+        self._build_adaptive_test_dicts()
+        (self.root / "adaptive").write_text("1\n", encoding="utf-8")
+        (self.root / "learn_rime").write_text("1\n", encoding="utf-8")
+        now = int(time.time())
+        events = [
+            {"term": "今天", "ts": now, "after_voice": False, "voice_text": "", "backspaces": 0, "app_id": "code"},
+            {"term": "12345", "ts": now, "after_voice": False, "voice_text": "", "backspaces": 0, "app_id": "code"},
+            {"term": "Ab1!xyz9", "ts": now, "after_voice": False, "voice_text": "", "backspaces": 0, "app_id": "code"},
+            {"term": "一次词", "ts": now, "after_voice": False, "voice_text": "", "backspaces": 0, "app_id": "code"},
+            {"term": "万象词库", "ts": now, "after_voice": False, "voice_text": "", "backspaces": 0, "app_id": "code"},
+            {"term": "万象词库", "ts": now, "after_voice": False, "voice_text": "", "backspaces": 0, "app_id": "code"},
+            {"term": "Rime", "ts": now, "after_voice": True, "voice_text": "帮我看下瑞姆", "backspaces": 2, "app_id": "code"},
+            {"term": "万象", "ts": now, "after_voice": True, "voice_text": "帮我看下万向", "backspaces": 2, "app_id": "code"},
+        ]
+        qfile = self.root / "learn_queue.jsonl"
+        qfile.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n", encoding="utf-8")
+
+        processed = self.api["flush_learn_queue"](now=now)
+        self.assertGreaterEqual(processed, 5)
+        self.assertFalse(qfile.exists())
+
+        status = self.api["learn_status"](flush=False, now=now)
+        by_term = {t["term"]: t for t in status["user_terms"]}
+        # jichu 常见词和非法 token 被过滤
+        self.assertNotIn("今天", by_term)
+        self.assertNotIn("12345", by_term)
+        self.assertNotIn("Ab1!xyz9", by_term)
+        # 普通生僻词 1 次未激活，2 次激活
+        self.assertFalse(by_term["一次词"]["active"])
+        self.assertTrue(by_term["万象词库"]["active"])
+        # 语音后改错 1 次即激活，且同音改错 edit_hits=2
+        self.assertTrue(by_term["Rime"]["active"])
+        self.assertEqual(by_term["Rime"]["edit_hits"], 1)
+        self.assertTrue(by_term["万象"]["active"])
+        self.assertEqual(by_term["万象"]["edit_hits"], 2)
+
+        # 召回优先命中个人动态词
+        recalled = self.api["recall_lexicon_terms"]("帮我看下万向磁苦", max_terms=6, adaptive=True, app_id="code")
+        self.assertIn("万象", recalled)
+        self.assertIn("Rime", recalled)
+
+        # pin / block / delete / reset
+        self.api["learn_pin"]("一次词", True)
+        st2 = self.api["learn_status"](flush=False)
+        self.assertTrue(next(t for t in st2["user_terms"] if t["term"] == "一次词")["active"])
+
+        self.api["learn_block"]("万象")
+        # 被屏蔽词再次出现在队列中也不能复活
+        qfile.write_text(json.dumps({"term": "万象", "ts": now, "after_voice": True, "voice_text": "万向"}) + "\n", encoding="utf-8")
+        self.api["flush_learn_queue"](now=now)
+        st3 = self.api["learn_status"](flush=False)
+        self.assertNotIn("万象", {t["term"] for t in st3["user_terms"]})
+        self.assertEqual(st3["blocked_count"], 1)
+
+        self.api["learn_delete"]("一次词")
+        st4 = self.api["learn_status"](flush=False)
+        self.assertNotIn("一次词", {t["term"] for t in st4["user_terms"]})
+
+        self.api["learn_reset"]()
+        st5 = self.api["learn_status"](flush=False)
+        self.assertEqual(st5["user_terms"], [])
+        self.assertEqual(st5["blocked_count"], 0)
+
+    def test_transcribe_adaptive_integration_no_privacy_leak(self):
+        self._build_adaptive_test_dicts()
+        (self.root / "adaptive").write_text("1\n", encoding="utf-8")
+        (self.root / "learn_rime").write_text("1\n", encoding="utf-8")
+        (self.root / "context").write_text("secret-ide-app\t1700000000\n", encoding="utf-8")
+        (self.root / "ai_polish").write_text("light", encoding="utf-8")
+
+        now = int(time.time())
+        for _ in range(4):
+            self.api["record_domain_feedback"]("微内核架构", app_id="secret-ide-app", now=now)
+        (self.root / "learn_queue.jsonl").write_text(
+            json.dumps({"term": "Rime", "ts": now, "after_voice": True, "voice_text": "瑞姆", "app_id": "secret-ide-app"}) + "\n",
+            encoding="utf-8",
+        )
+
+        captured_chat_payloads = []
+        self.api["read_config"] = lambda: "sk-test"
+
+        def fake_urlopen(req, timeout=10):
+            url = req.full_url
+            if "asr" in url:
+                return io.BytesIO(json.dumps({"text": "帮我看下里丝光", "duration_ms": 900}).encode("utf-8"))
+            body = json.loads(req.data.decode("utf-8"))
+            captured_chat_payloads.append(body)
+            return io.BytesIO(json.dumps({
+                "choices": [{"message": {"content": "帮我看下里斯广"}}]
+            }).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            status, out = self.api["transcribe"](b"RIFF" + b"\x00" * 40, "wav", ("full", {}), time.monotonic() + 10)
+
+        self.assertEqual(status, "ok")
+        self.assertEqual(out, "帮我看下里斯广")
+        self.assertEqual(len(captured_chat_payloads), 1)
+        sys_msg = captured_chat_payloads[0]["messages"][0]["content"]
+        self.assertIn("里斯广", sys_msg)
+        self.assertIn("Rime", sys_msg)
+        self.assertIn("当前领域参考：", sys_msg)
+        # 绝不向云端上传 app_id
+        self.assertNotIn("secret-ide-app", json.dumps(captured_chat_payloads[0], ensure_ascii=False))
 
 
 if __name__ == "__main__":

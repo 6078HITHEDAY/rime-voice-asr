@@ -15,6 +15,11 @@ local ENABLED = "/dev/shm/asr-voice/enabled"
 local STATEF = "/dev/shm/asr-voice/state"
 local HOTKEY_RUN = "/dev/shm/asr-voice/hotkey"
 local HOTKEY_CFG = CFG_BASE .. "/deepseek-asr/hotkey"
+local LEARN_RIME = "/dev/shm/asr-voice/learn_rime"
+local CONTEXTF = "/dev/shm/asr-voice/context"
+local LEARN_QUEUE = "/dev/shm/asr-voice/learn_queue.jsonl"
+local LEARN_QUEUE_MAX = 64 * 1024
+local VOICE_EDIT_WINDOW = 15
 local LOGF = "/dev/shm/asr_voice.log"
 local LOG_MAX = 512 * 1024      -- 日志超过 512KB 就清空重来（/dev/shm 是内存）
 local START_TIMEOUT = 3
@@ -46,6 +51,14 @@ local active = {
 
 local cached_hotkey = "F9"
 local hotkey_checked_at = -1
+local cached_learn = false
+local learn_checked_at = -1
+local committing_voice = false
+local voice_ctx = {
+  text = "",
+  ts = 0,
+  backspaces = 0,
+}
 
 local function read_trimmed(path)
   local f = io.open(path, "r")
@@ -77,6 +90,98 @@ end
 -- 总开关由 GNOME 扩展 asr-osd 维护：扩展启用且设置里打开才写 "1"
 local function voice_enabled()
   return read_trimmed(ENABLED) == "1"
+end
+
+local function rime_learn_enabled()
+  local now = os.time()
+  if now ~= learn_checked_at then
+    learn_checked_at = now
+    cached_learn = read_trimmed(LEARN_RIME) == "1"
+  end
+  return cached_learn
+end
+
+local function read_app_id()
+  local f = io.open(CONTEXTF, "r")
+  if not f then
+    return ""
+  end
+  local line = f:read("*l") or ""
+  f:close()
+  local app_id = line:match("^([^\t\r\n]+)") or ""
+  if #app_id > 48 then
+    app_id = app_id:sub(1, 48)
+  end
+  return app_id
+end
+
+local function json_escape(s)
+  return (s:gsub('[\\"\b\f\n\r\t]', {
+    ["\\"] = "\\\\",
+    ['"'] = '\\"',
+    ["\b"] = "\\b",
+    ["\f"] = "\\f",
+    ["\n"] = "\\n",
+    ["\r"] = "\\r",
+    ["\t"] = "\\t",
+  }):gsub("[%c]", function(c)
+    return string.format("\\u%04x", string.byte(c))
+  end))
+end
+
+local function utf8_prefix(s, max_bytes)
+  if #s <= max_bytes then
+    return s
+  end
+  local i = max_bytes
+  while i > 0 and string.byte(s, i) >= 0x80 and string.byte(s, i) < 0xC0 do
+    i = i - 1
+  end
+  if i > 0 and string.byte(s, i) >= 0xC0 then
+    i = i - 1
+  end
+  return s:sub(1, i)
+end
+
+local function is_valid_commit_text(text)
+  if not text or #text < 2 or #text > 48 then
+    return false
+  end
+  if text:find("[%s%c]") then
+    return false
+  end
+  if text:match("^%d+$") or text:match("^[%p]+$") then
+    return false
+  end
+  return true
+end
+
+local function append_learn_event(text)
+  local rf = io.open(LEARN_QUEUE, "r")
+  local oversize = false
+  if rf then
+    local size = rf:seek("end") or 0
+    rf:close()
+    oversize = size > LEARN_QUEUE_MAX
+  end
+  local f = io.open(LEARN_QUEUE, oversize and "w" or "a")
+  if not f then
+    return
+  end
+  local now = os.time()
+  local after_voice = voice_ctx.ts > 0 and (now - voice_ctx.ts) <= VOICE_EDIT_WINDOW
+  local app_id = read_app_id()
+  local line = string.format(
+    '{"term":"%s","ts":%d,"after_voice":%s,"voice_text":"%s","backspaces":%d,"app_id":"%s"}\n',
+    json_escape(text),
+    now,
+    after_voice and "true" or "false",
+    after_voice and json_escape(utf8_prefix(voice_ctx.text, 300)) or "",
+    after_voice and voice_ctx.backspaces or 0,
+    json_escape(app_id)
+  )
+  f:write(line)
+  f:close()
 end
 
 local function is_recording_state()
@@ -140,7 +245,17 @@ local function stop_and_commit(sid, env)
     if voice_enabled() then
       active.short_streak = 0
       active.throttled = false
-      env.engine:commit_text(text)
+      committing_voice = true
+      local ok, err = pcall(function()
+        env.engine:commit_text(text)
+      end)
+      committing_voice = false
+      if not ok then
+        error(err)
+      end
+      voice_ctx.text = text
+      voice_ctx.ts = os.time()
+      voice_ctx.backspaces = 0
       log("commit bytes=" .. #text)
     else
       log("drop disabled bytes=" .. #text)
@@ -166,6 +281,13 @@ end
 function M.func(key, env)
   local repr = key:repr() or ""
   local trigger = get_hotkey()
+
+  if repr == "BackSpace" and rime_learn_enabled() then
+    local now = os.time()
+    if voice_ctx.ts > 0 and (now - voice_ctx.ts) <= VOICE_EDIT_WINDOW then
+      voice_ctx.backspaces = voice_ctx.backspaces + 1
+    end
+  end
 
   if is_escape_press(repr) then
     if active.down then
@@ -243,7 +365,28 @@ function M.func(key, env)
   return kNoop
 end
 
+function M.init(env)
+  local ctx = env and env.engine and env.engine.context
+  if ctx and ctx.commit_notifier and ctx.commit_notifier.connect then
+    env._asr_commit_conn = ctx.commit_notifier:connect(function(c)
+      if committing_voice or not rime_learn_enabled() then
+        return
+      end
+      local text = c and c.get_commit_text and c:get_commit_text() or ""
+      if is_valid_commit_text(text) then
+        append_learn_event(text)
+      end
+    end)
+  end
+end
+
 function M.fini(env)
+  if env and env._asr_commit_conn then
+    pcall(function()
+      env._asr_commit_conn:disconnect()
+    end)
+    env._asr_commit_conn = nil
+  end
   if active.owner == env then
     local sid = active.sid
     active.down, active.sid, active.owner, active.key, active.cancelled = false, nil, nil, nil, false
